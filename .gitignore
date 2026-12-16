@@ -1,0 +1,13 @@
+/config*.yaml
+!/config.template.yaml
+!/config.example.yaml
+*.conf
+*.key
+*.pem
+.env*
+*.zip
+*.exe
+*.test
+/wg-endpoint-manager
+/wg-endpoint-manager-linux-*
+/SHA256SUMS

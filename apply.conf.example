@@ -1,0 +1,6 @@
+# Optional drop-in for wg-endpoint-manager.service only.
+# Read README and confirm the probe with -once before using this.
+[Service]
+ExecStart=
+ExecStart=/usr/local/sbin/wg-endpoint-manager -config /etc/wg-endpoint-manager/config.yaml -apply
+ExecStopPost=/usr/local/sbin/wg-endpoint-manager -apply -cleanup

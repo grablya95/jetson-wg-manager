@@ -1,0 +1,8 @@
+[Unit]
+Description=Retry failed wg-quick@wg0 after a delay
+
+[Timer]
+OnActiveSec=30s
+AccuracySec=1s
+Unit=wg-quick@wg0.service
+RemainAfterElapse=no

@@ -1,0 +1,5 @@
+# Optional drop-in for wg-quick@wg0.service only.
+# Use ONLY when the sole existing ExecStartPre is the obsolete DNS test
+# and Endpoint is already a numeric address in wg0.conf.
+[Service]
+ExecStartPre=

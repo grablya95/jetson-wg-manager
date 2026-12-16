@@ -1,0 +1,23 @@
+[Unit]
+Description=WireGuard endpoint manager (observe by default)
+After=network.target wg-quick@wg0.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Do not pull in wg-quick: starting the observer must not start the VPN.
+ExecStart=/usr/local/sbin/wg-endpoint-manager -config /etc/wg-endpoint-manager/config.yaml
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

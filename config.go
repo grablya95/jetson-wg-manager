@@ -1,0 +1,108 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+)
+
+type Config struct {
+	Interface   string        `yaml:"interface"`
+	Peer        string        `yaml:"peer_public_key"`
+	Probe       string        `yaml:"tunnel_ip"`
+	Host        string        `yaml:"hostname"`
+	Port        uint16        `yaml:"port"`
+	Static      []string      `yaml:"fallback_ips"`
+	Uplinks     []string      `yaml:"alternate_uplinks"`
+	Interval    time.Duration `yaml:"check_interval"`
+	Timeout     time.Duration `yaml:"ping_timeout"`
+	Failures    int           `yaml:"failed_checks"`
+	Trial       time.Duration `yaml:"trial_timeout"`
+	Retry       time.Duration `yaml:"retry_interval"`
+	MaxRetry    time.Duration `yaml:"max_retry_interval"`
+	Refresh     time.Duration `yaml:"dns_refresh"`
+	CacheTTL    time.Duration `yaml:"cache_ttl"`
+	StartupOnly bool          `yaml:"startup_only"`
+
+	key    wgtypes.Key
+	target netip.Addr
+	pins   []netip.Addr
+}
+
+var ifaceName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$`)
+var dnsName = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+func readConfig(path string) (Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	return parseConfig(b)
+}
+func parseConfig(b []byte) (Config, error) {
+	c := Config{Interval: 10 * time.Second, Timeout: 2 * time.Second, Failures: 3,
+		Trial: 12 * time.Second, Retry: 5 * time.Second, MaxRetry: 30 * time.Second, Refresh: 5 * time.Minute, CacheTTL: 24 * time.Hour}
+	d := yaml.NewDecoder(bytes.NewReader(b))
+	d.KnownFields(true)
+	if err := d.Decode(&c); err != nil {
+		return c, err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return c, errors.New("expected exactly one YAML document")
+	}
+	k, err := wgtypes.ParseKey(c.Peer)
+	if err != nil || k == (wgtypes.Key{}) {
+		return c, errors.New("invalid peer_public_key")
+	}
+	c.key = k
+	if !ifaceName.MatchString(c.Interface) || c.Port == 0 {
+		return c, errors.New("invalid interface or port")
+	}
+	ip, err := netip.ParseAddr(c.Probe)
+	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+		return c, errors.New("tunnel_ip must be an IPv4 unicast address of the remote peer")
+	}
+	c.target = ip
+	c.Host = strings.TrimSuffix(strings.ToLower(c.Host), ".")
+	if c.Host != "" && (!dnsName.MatchString(c.Host) || len(c.Host) > 253) {
+		return c, errors.New("invalid hostname")
+	}
+	if len(c.Static) > 6 || (len(c.Static) == 0 && c.Host == "") {
+		return c, errors.New("expected hostname or up to six fallback_ips")
+	}
+	for _, s := range c.Static {
+		a, e := netip.ParseAddr(s)
+		if e != nil || a.Zone() != "" || a.Is4In6() || !a.IsGlobalUnicast() || a == ip {
+			return c, fmt.Errorf("invalid fallback address %q", s)
+		}
+		c.pins = append(c.pins, a)
+	}
+	if len(c.Uplinks) > 4 || (len(c.Uplinks) > 0 && len(c.Static) == 0) {
+		return c, errors.New("alternate_uplinks requires pinned IPs and at most four interfaces")
+	}
+	if c.StartupOnly && len(c.Uplinks) > 0 {
+		return c, errors.New("startup_only cannot own temporary routes")
+	}
+	for _, v := range c.Uplinks {
+		if !ifaceName.MatchString(v) || v == c.Interface || v == "lo" {
+			return c, errors.New("bad alternate uplink name")
+		}
+	}
+	s := time.Second
+	if c.Failures < 2 || c.Failures > 10 || c.Interval < 3*s || c.Interval > 10*time.Minute ||
+		c.Timeout < s || c.Timeout > 10*s || c.Trial < 2*c.Timeout+s || c.Trial > 60*s ||
+		c.Retry < 2*s || c.MaxRetry < c.Retry || c.MaxRetry > 10*time.Minute ||
+		c.Refresh < 30*s || c.Refresh > 24*time.Hour || (c.CacheTTL != 0 && c.CacheTTL < time.Minute) || c.CacheTTL > 30*24*time.Hour {
+		return c, errors.New("invalid retry, ping, DNS, cache or timing limits; see README")
+	}
+	return c, nil
+}
