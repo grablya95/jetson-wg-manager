@@ -12,8 +12,8 @@ if [ "$#" = 0 ] && [ "$(uname -s)-$(uname -m)" != Linux-aarch64 ]; then
     exit 1
 fi
 name=wg-endpoint-manager-arm64
-url='https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/e5be9f5d0855aa1365f17b3c86f83a2176c1494d/dist/wg-endpoint-manager-arm64'
-sha='ffdbd97231dc064226095f3264a8912e39a59d4b60720b884896e07846af367a'
+url='https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/c244935f1bed5ab092d0721675faa8dc3290583f/dist/wg-endpoint-manager-arm64'
+sha='baf026e9aa3e0469293eddaaf6408f8ae2309389d2b128851a7d807910cfc2bb'
 umask 077
 dir=$(mktemp -d "./.wg-install.XXXXXXXX")
 trap 'rm -f "$dir/$name"; rmdir "$dir"' EXIT
