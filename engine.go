@@ -50,6 +50,7 @@ type manager struct {
 	message     string
 	noEchoSince time.Time
 	boot        bootState
+	retryLink   time.Time
 }
 
 func (m *manager) note(format string, args ...any) {
@@ -167,7 +168,7 @@ func (m *manager) attempt(ctx context.Context, old snapshot, p path) (bool, erro
 // One failed family never stops the recovery loop. Only one trial can run at a time.
 func (m *manager) step(ctx context.Context) (time.Duration, bool) {
 	c := m.c
-	if c.StartupOnly && !c.target.IsValid() && c.WireGuard != "" {
+	if (c.StartupOnly || c.Mode == "watchdog") && !c.target.IsValid() && c.WireGuard != "" {
 		return m.startup(ctx, time.Now())
 	}
 	s, err := m.sys.read()

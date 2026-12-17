@@ -24,7 +24,7 @@ func fixture(t *testing.T, body, extra string) (Config, error) {
 }
 func TestImportAutomatic(t *testing.T) {
 	c, e := fixture(t, testConf, "")
-	if e != nil || c.Peer != testPeer || c.Host != "vpn.example.org" || c.Port != 51820 || c.Interface != "wg0" || c.target.IsValid() || !c.StartupOnly {
+	if e != nil || c.Peer != testPeer || c.Host != "vpn.example.org" || c.Port != 51820 || c.Interface != "wg0" || c.target.IsValid() || c.StartupOnly || c.Mode != "watchdog" {
 		t.Fatal(e)
 	}
 	for _, addr := range []netip.AddrPort{v4, v6} {
@@ -109,6 +109,7 @@ func TestPersistentAnswersAndBootstrap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.UseStale = false
 	file := filepath.Join(t.TempDir(), "dns-cache.yaml")
 	d := loadDNS(file, c)
 	now := time.Now()
@@ -156,7 +157,7 @@ func TestInstallFiles(t *testing.T) {
 	if _, err := checkDestination(p, unit); err == nil {
 		t.Fatal("custom config not protected")
 	}
-	if !bytes.Contains(unit, []byte("config.yaml -apply")) || !bytes.Contains(defaults, []byte("startup_only: true")) {
+	if !bytes.Contains(unit, []byte("config.yaml -apply")) || !bytes.Contains(defaults, []byte("mode: watchdog")) {
 		t.Fatal("wrong defaults")
 	}
 }

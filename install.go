@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -72,6 +73,12 @@ func checkDestination(path string, want []byte) (bool, error) {
 	return true, nil
 }
 
+// Only migrate the exact defaults shipped by the previous installer.
+// A customized startup-only configuration must never be silently replaced.
+func previousDefaults(data []byte) bool {
+	return fmt.Sprintf("%x", sha256.Sum256(data)) == "92ba8ca2526c40b70a735ec5392d97b040480083e0a8299ea47abc0fa8d4de90"
+}
+
 func installService() error {
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		return errors.New("run with sudo on Linux")
@@ -96,17 +103,31 @@ func installService() error {
 	if _, err := os.Stat("/sys/class/net/wg0"); err == nil && exec.Command(systemctl, "is-active", "--quiet", "wg-quick@wg0.service").Run() != nil {
 		return errors.New("wg0 already exists outside active wg-quick@wg0; not starting a second manager")
 	}
-	_, statErr := os.Lstat(defaultConfig)
-	configExists := statErr == nil
-	if !configExists && !errors.Is(statErr, os.ErrNotExist) {
+	info, statErr := os.Lstat(defaultConfig)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
-	c, err := readConfig(defaultConfig)
+	configExists := statErr == nil
+	var original []byte
+	selected := defaults
+	if configExists {
+		if !info.Mode().IsRegular() {
+			return errors.New("config.yaml must be a regular file")
+		}
+		original, err = os.ReadFile(defaultConfig)
+		if err != nil {
+			return err
+		}
+		if !previousDefaults(original) {
+			selected = original
+		}
+	}
+	c, err := parseConfig(selected)
 	if err != nil {
 		return err
 	}
-	if c.WireGuard != defaultWG || c.Interface != "wg0" || !c.StartupOnly || c.target.IsValid() {
-		return errors.New("existing configuration differs from automatic startup mode; review config.yaml before installing")
+	if c.WireGuard != defaultWG || c.Interface != "wg0" || c.Mode != "watchdog" || c.target.IsValid() {
+		return errors.New("custom config preserved: for watchdog remove startup_only and set mode: watchdog in config.yaml")
 	}
 	serviceExists, err := checkDestination(unitPath, unit)
 	if err != nil {
@@ -123,16 +144,30 @@ func installService() error {
 	if err != nil {
 		return err
 	}
-	if !configExists {
+	if previousDefaults(original) {
+		backup := defaultConfig + ".pre-watchdog"
+		exists, e := checkDestination(backup, original)
+		if e != nil {
+			return e
+		}
+		if !exists {
+			if e := installFile(backup, original, 0600); e != nil {
+				return e
+			}
+		}
+		fmt.Println("Migrating original configuration to watchdog. Backup:", backup)
+	}
+	// The new binary understands both templates, the old one cannot read mode.
+	if err = installFile(executable, binary, 0755); err != nil {
+		return err
+	}
+	if !configExists || previousDefaults(original) {
 		if err = os.MkdirAll(filepath.Dir(defaultConfig), 0700); err != nil {
 			return err
 		}
 		if err = installFile(defaultConfig, defaults, 0600); err != nil {
 			return err
 		}
-	}
-	if err = installFile(executable, binary, 0755); err != nil {
-		return err
 	}
 	if !serviceExists {
 		if err = installFile(unitPath, unit, 0644); err != nil {
@@ -149,7 +184,7 @@ func installService() error {
 			return fmt.Errorf("systemctl %v: %w", args, err)
 		}
 	}
-	fmt.Println("Installed and started. Check: journalctl -u wg-endpoint-manager -b -n 20 --no-pager")
+	fmt.Println("Watchdog installed and started. Check: journalctl -u wg-endpoint-manager -b -n 20 --no-pager")
 	if c.Host == "" {
 		fmt.Println("Numeric Endpoint: DNS failover requires a hostname or additional fallback_ips.")
 	}

@@ -87,7 +87,7 @@ func resolve(ctx context.Context, c Config, v4 bool, out chan<- answer) {
 				return
 			}
 			if prior != "error" {
-				log.Printf("DNS %s: %v; keeping static and unexpired cached candidates", family, err)
+				log.Printf("DNS %s: %v; keeping available fallback addresses", family, err)
 			}
 			prior = "error"
 			delay = retry
@@ -167,6 +167,20 @@ func (s sourceList) list(c Config, current netip.AddrPort, now time.Time) []neti
 		if age := now.Sub(record.stamp); age >= 0 && age < c.CacheTTL {
 			for _, ip := range record.ips {
 				add(ip)
+			}
+		}
+	}
+	// During a DNS outage the Jetson RTC may predate the last good boot.
+	// Only use records bound to this exact peer, hostname and port.
+	if c.Mode == "watchdog" && c.CacheTTL > 0 && c.UseStale {
+		if s.last.Peer == c.Peer && s.last.Host == c.Host && s.last.Endpoint.Port() == c.Port && public(s.last.Endpoint.Addr()) {
+			add(s.last.Endpoint.Addr())
+		}
+		if s.saved.Peer == c.Peer && s.saved.Host == c.Host && s.saved.Port == c.Port {
+			for _, a := range slices.Concat(s.saved.A, s.saved.AAAA) {
+				if public(a) {
+					add(a)
+				}
 			}
 		}
 	}

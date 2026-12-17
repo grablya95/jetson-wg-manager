@@ -54,7 +54,7 @@ func prepareHosts() error {
 	if err != nil {
 		return err
 	}
-	if c.Interface != "wg0" || c.WireGuard != defaultWG || c.Host == "" || !c.StartupOnly {
+	if c.Interface != "wg0" || c.WireGuard != defaultWG || c.Host == "" || (!c.StartupOnly && c.Mode != "watchdog") {
 		return nil
 	}
 	data, err := os.ReadFile("/etc/hosts")

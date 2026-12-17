@@ -88,7 +88,7 @@ func lock(dir string) (*os.File, error) {
 }
 func run(ctx context.Context) (err error) {
 	prepare := flag.Bool("prepare-hosts", false, "prepare the service-local hosts file for wg-quick")
-	install := flag.Bool("install", false, "install and start the systemd startup manager")
+	install := flag.Bool("install", false, "install and start the systemd manager")
 	conf := flag.String("config", defaultConfig, "YAML configuration")
 	apply := flag.Bool("apply", false, "allow live endpoint updates and configured temporary routes")
 	check := flag.Bool("check", false, "parse and validate the configuration offline")
@@ -127,7 +127,7 @@ func run(ctx context.Context) (err error) {
 		return e
 	}
 	if *check {
-		fmt.Printf("OK interface=%s startup_only=%t hostname=%s port=%d\n", c.Interface, c.StartupOnly, c.Host, c.Port)
+		fmt.Printf("OK interface=%s mode=%s hostname=%s port=%d\n", c.Interface, c.Mode, c.Host, c.Port)
 		return nil
 	}
 	l.c = c
@@ -190,7 +190,7 @@ func run(ctx context.Context) (err error) {
 		}
 		return changed
 	}
-	log.Printf("interface=%s apply=%v startup_only=%v fallback_ips=%v alternate_uplinks=%v", c.Interface, *apply, c.StartupOnly, c.pins, c.Uplinks)
+	log.Printf("interface=%s apply=%v mode=%s fallback_ips=%v alternate_uplinks=%v", c.Interface, *apply, c.Mode, c.pins, c.Uplinks)
 	events := make(chan struct{}, 1)
 	dns := make(chan answer, 2)
 	if c.Host != "" {

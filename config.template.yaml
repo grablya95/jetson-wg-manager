@@ -1,3 +1,6 @@
-# Имя и порт сервера берутся из Endpoint, ключ из PublicKey.
+# Автоматичне відновлення wg0. Порт і ключ читаються з конфігурації WireGuard.
 wireguard_config: /etc/wireguard/wg0.conf
-startup_only: true
+mode: watchdog
+check_interval: 30s
+failure_timeout: 180s
+use_stale_cache: true

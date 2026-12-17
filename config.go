@@ -19,7 +19,10 @@ const defaultConfig = "/etc/wg-endpoint-manager/config.yaml"
 const defaultWG = "/etc/wireguard/wg0.conf"
 
 type Config struct {
-	WireGuard string `yaml:"wireguard_config"`
+	Mode           string        `yaml:"mode"`
+	FailureTimeout time.Duration `yaml:"failure_timeout"`
+	UseStale       bool          `yaml:"use_stale_cache"`
+	WireGuard      string        `yaml:"wireguard_config"`
 
 	Interface   string        `yaml:"interface"`
 	Peer        string        `yaml:"peer_public_key"`
@@ -57,7 +60,7 @@ func readConfig(path string) (Config, error) {
 	return parseConfig(b)
 }
 func parseConfig(b []byte) (Config, error) {
-	c := Config{StartupOnly: true, Interval: 10 * time.Second, Timeout: 2 * time.Second, Failures: 3,
+	c := Config{UseStale: true, FailureTimeout: 180 * time.Second, Interval: 30 * time.Second, Timeout: 2 * time.Second, Failures: 3,
 		Trial: 12 * time.Second, Retry: 5 * time.Second, MaxRetry: 30 * time.Second, Refresh: 5 * time.Minute, CacheTTL: 24 * time.Hour}
 	d := yaml.NewDecoder(bytes.NewReader(b))
 	d.KnownFields(true)
@@ -69,6 +72,38 @@ func parseConfig(b []byte) (Config, error) {
 	}
 	if c.WireGuard == "" && c.Interface == "" && c.Host == "" && c.Port == 0 {
 		c.WireGuard = defaultWG
+	}
+	var fields map[string]any
+	if err := yaml.Unmarshal(b, &fields); err != nil {
+		return c, err
+	}
+	if _, legacy := fields["startup_only"]; legacy {
+		if c.Mode != "" {
+			return c, errors.New("use either mode or startup_only")
+		}
+		if c.StartupOnly {
+			c.Mode = "startup"
+		} else {
+			c.Mode = "icmp"
+		}
+	}
+	if c.Mode == "" {
+		if c.Probe != "" {
+			c.Mode = "icmp"
+		} else {
+			c.Mode = "watchdog"
+		}
+	}
+	switch c.Mode {
+	case "watchdog":
+		if c.WireGuard == "" || c.Probe != "" || len(c.Uplinks) > 0 || c.FailureTimeout < 150*time.Second || c.FailureTimeout > time.Hour || c.Interval > c.FailureTimeout/2 {
+			return c, errors.New("watchdog requires wireguard_config, no ICMP target or uplinks, failure_timeout 150s..1h and check_interval <= half of it")
+		}
+	case "startup":
+		c.StartupOnly = true
+	case "icmp":
+	default:
+		return c, errors.New("mode must be watchdog, startup or icmp")
 	}
 	if c.WireGuard != "" {
 		if err := c.importPeer(); err != nil {
@@ -84,7 +119,7 @@ func parseConfig(b []byte) (Config, error) {
 		return c, errors.New("invalid interface or port")
 	}
 	ip, err := netip.ParseAddr(c.Probe)
-	if c.Probe == "" && c.StartupOnly && c.WireGuard != "" {
+	if c.Probe == "" && (c.StartupOnly || c.Mode == "watchdog") && c.WireGuard != "" {
 		ip = netip.Addr{}
 	} else if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
 		return c, errors.New("tunnel_ip must be an IPv4 unicast address of the remote peer")
