@@ -8,7 +8,6 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-RemainAfterExit=yes
 ExecStartPre=-/usr/local/sbin/wg-endpoint-manager -prepare-hosts
 ExecStart=/usr/local/sbin/wg-endpoint-manager -config /etc/wg-endpoint-manager/config.yaml -apply
 Restart=on-failure

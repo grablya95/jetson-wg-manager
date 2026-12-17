@@ -25,7 +25,7 @@ func wake(ch chan<- struct{}) {
 
 // Changes merely trigger a probe. Ignore our own route changes and coalesce
 // bursts. The periodic check also works if netlink subscriptions are lost.
-func watch(ctx context.Context, events chan<- struct{}) {
+func watch(ctx context.Context, iface string, events chan<- struct{}) {
 	links := make(chan nl.LinkUpdate, 16)
 	addrs := make(chan nl.AddrUpdate, 16)
 	routes := make(chan nl.RouteUpdate, 32)
@@ -45,14 +45,20 @@ func watch(ctx context.Context, events chan<- struct{}) {
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-links:
+		case l, ok := <-links:
 			if !ok {
 				links = nil
 				continue
 			}
-		case _, ok := <-addrs:
+			if l.Link != nil && l.Link.Attrs().Name == iface {
+				continue
+			}
+		case a, ok := <-addrs:
 			if !ok {
 				addrs = nil
+				continue
+			}
+			if link, err := nl.LinkByIndex(a.LinkIndex); err == nil && link.Attrs().Name == iface {
 				continue
 			}
 		case r, ok := <-routes:
@@ -197,7 +203,7 @@ func run(ctx context.Context) (err error) {
 		go resolve(ctx, c, true, dns)
 		go resolve(ctx, c, false, dns)
 	}
-	go watch(ctx, events)
+	go watch(ctx, c.Interface, events)
 
 	for ctx.Err() == nil {
 		delay, up := m.step(ctx)
@@ -233,12 +239,16 @@ func run(ctx context.Context) (err error) {
 			case <-ctx.Done():
 				return nil
 			case <-events:
+				m.notifyNetChange(time.Now())
 				if next.After(earliest) {
 					next = earliest
 				}
 			case a := <-dns:
-				if receive(a) && !up && next.After(earliest) {
-					next = earliest
+				if receive(a) && !up {
+					m.notifyDNSChange()
+					if next.After(earliest) {
+						next = earliest
+					}
 				}
 			case <-time.After(time.Until(next)):
 				break wait

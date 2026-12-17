@@ -81,15 +81,28 @@ func (l *linuxSystem) read() (snapshot, error) {
 		}
 	}
 	p := d.Peers[owner]
+	var ep netip.AddrPort
 	if p.Endpoint == nil {
-		return s, errors.New("no initial endpoint; use a numeric Endpoint in wg0.conf")
+		if l.c.target.IsValid() {
+			return s, errors.New("no initial endpoint; use a numeric Endpoint in wg0.conf")
+		}
+	} else {
+		a := p.Endpoint.AddrPort()
+		if !a.IsValid() || a.Addr().Zone() != "" || a.Port() == 0 {
+			return s, errors.New("invalid runtime endpoint")
+		}
+		ep = netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
 	}
-	a := p.Endpoint.AddrPort()
-	if !a.IsValid() || a.Addr().Zone() != "" || a.Port() == 0 {
-		return s, errors.New("invalid runtime endpoint")
-	}
-	s = snapshot{ID: dev.Index, Local: d.PublicKey.String(), Mark: d.FirewallMark, Endpoint: netip.AddrPortFrom(a.Addr().Unmap(), a.Port()), Handshake: p.LastHandshakeTime, RX: p.ReceiveBytes, TX: p.TransmitBytes, Keepalive: p.PersistentKeepaliveInterval}
+	s = snapshot{ID: dev.Index, Local: d.PublicKey.String(), Mark: d.FirewallMark, Endpoint: ep, Handshake: p.LastHandshakeTime, RX: p.ReceiveBytes, TX: p.TransmitBytes, Keepalive: p.PersistentKeepaliveInterval}
 	return s, nil
+}
+
+func (l *linuxSystem) hasRoute(s snapshot) bool {
+	if !s.Endpoint.IsValid() {
+		return false
+	}
+	idx := lookup(s.Endpoint.Addr(), s.Mark)
+	return idx > 0 && idx != s.ID
 }
 
 func (l *linuxSystem) set(expect snapshot, ep netip.AddrPort) error {

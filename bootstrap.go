@@ -12,6 +12,8 @@ import (
 
 const hostsFile = "/run/wg-endpoint-manager/hosts"
 
+var routeFilter func(netip.Addr) bool
+
 func dnsPath(c Config) string {
 	if c.Interface == "wg0" {
 		return "/var/lib/wg-endpoint-manager/dns-cache.yaml"
@@ -22,6 +24,10 @@ func dnsPath(c Config) string {
 // Preserve explicit system mappings. Do not write to /etc/hosts. A systemd
 // service-local mount makes this copy visible to wg-quick only at startup.
 func hostsCopy(original []byte, c Config, d dnsConfig, last lastGood, now time.Time) []byte {
+	return hostsCopyWithRoutes(original, c, d, last, now, nil)
+}
+
+func hostsCopyWithRoutes(original []byte, c Config, d dnsConfig, last lastGood, now time.Time, routable func(netip.Addr) bool) []byte {
 	if c.Host == "" || !dnsName.MatchString(c.Host) || c.Host != d.Host || c.Peer != d.Peer || c.Port != d.Port || c.CacheTTL <= 0 {
 		return nil
 	}
@@ -34,8 +40,20 @@ func hostsCopy(original []byte, c Config, d dnsConfig, last lastGood, now time.T
 		}
 	}
 	sources := sourceList{saved: d, last: last}
+	eps := sources.list(c, netip.AddrPort{}, now)
+	if routable != nil {
+		var preferred, fallback []netip.AddrPort
+		for _, ep := range eps {
+			if routable(ep.Addr()) {
+				preferred = append(preferred, ep)
+			} else {
+				fallback = append(fallback, ep)
+			}
+		}
+		eps = append(preferred, fallback...)
+	}
 	var out bytes.Buffer
-	for _, ep := range sources.list(c, netip.AddrPort{}, now) {
+	for _, ep := range eps {
 		if !public(ep.Addr()) {
 			continue
 		}
@@ -62,7 +80,7 @@ func prepareHosts() error {
 		return err
 	}
 	last := readLast("/var/lib/wg-endpoint-manager/wg0.json", c)
-	b := hostsCopy(data, c, loadDNS(dnsPath(c), c), last, time.Now())
+	b := hostsCopyWithRoutes(data, c, loadDNS(dnsPath(c), c), last, time.Now(), routeFilter)
 	if len(b) == 0 {
 		return nil
 	}

@@ -19,6 +19,12 @@ import (
 const routeProto = 242
 const routeMetric = 42642
 
+func init() {
+	routeFilter = func(a netip.Addr) bool {
+		return lookup(a, 0) > 0
+	}
+}
+
 type routeLease struct {
 	Address netip.Addr
 	Gateway netip.Addr

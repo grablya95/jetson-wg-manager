@@ -184,6 +184,9 @@ func (s sourceList) list(c Config, current netip.AddrPort, now time.Time) []neti
 			}
 		}
 	}
+	if !current.IsValid() {
+		return out
+	}
 	// Make the other address family the first recovery attempt.
 	var sorted []netip.AddrPort
 	for _, same := range []bool{false, true} {

@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,6 +13,7 @@ import (
 type watchedFake struct {
 	*fake
 	starts, keepalives int
+	routable           func(netip.AddrPort) bool
 }
 
 func (w *watchedFake) ensureLink(context.Context) error { w.starts++; return nil }
@@ -20,10 +22,16 @@ func (w *watchedFake) ensureKeepalive(s snapshot) error {
 	w.s.Keepalive = 25 * time.Second
 	return nil
 }
+func (w *watchedFake) hasRoute(s snapshot) bool {
+	if w.routable != nil {
+		return w.routable(s.Endpoint)
+	}
+	return s.Endpoint.IsValid()
+}
 func (w *watchedFake) paths(candidates []netip.AddrPort, s snapshot) []path {
 	var ps []path
 	for _, candidate := range candidates {
-		if candidate != s.Endpoint {
+		if candidate != s.Endpoint && (w.routable == nil || w.routable(candidate)) {
 			ps = append(ps, path{Endpoint: candidate})
 		}
 	}
@@ -163,5 +171,146 @@ func TestUpgradeDefaults(t *testing.T) {
 	legacy, err := fixture(t, testConf, "startup_only: true")
 	if err != nil || !legacy.StartupOnly || legacy.Mode != "startup" {
 		t.Fatal(err, legacy.Mode)
+	}
+	if slices.Contains(splitLines(unit), "RemainAfterExit=yes") {
+		t.Fatal("watchdog unit must not set RemainAfterExit=yes")
+	}
+}
+
+func splitLines(b []byte) []string {
+	var lines []string
+	start := 0
+	for i, c := range b {
+		if c == '\n' {
+			lines = append(lines, string(b[start:i]))
+			start = i + 1
+		}
+	}
+	if start < len(b) {
+		lines = append(lines, string(b[start:]))
+	}
+	return lines
+}
+
+func TestFastRouteLossFailover(t *testing.T) {
+	m, w := newWatch(t)
+	now := time.Now()
+	w.s.Handshake = now
+	w.s.Endpoint = v4
+	m.sources.v4 = []netip.Addr{v4.Addr()}
+	m.sources.v6 = []netip.Addr{v6.Addr()}
+	m.sources.t4, m.sources.t6 = now, now
+	// Healthy at t=0.
+	if _, up := m.startup(t.Context(), now); !up {
+		t.Fatal("expected healthy initial state")
+	}
+	// IPv4 route disappears; 1s flap should not switch immediately.
+	w.routable = func(ep netip.AddrPort) bool { return ep == v6 }
+	if d, up := m.startup(t.Context(), now.Add(5*time.Second)); up || len(w.changes) != 0 || d != 2*time.Second {
+		t.Fatal("unexpected flap action", d, up, w.changes)
+	}
+	// After 2s unroutable confirmation, switches to IPv6 immediately without waiting 180s.
+	if _, up := m.startup(t.Context(), now.Add(7*time.Second)); up || !slices.Equal(w.changes, []netip.AddrPort{v6}) {
+		t.Fatal("expected fast route-loss switch", w.changes)
+	}
+}
+
+func TestNetworkChangeFastProbe(t *testing.T) {
+	m, w := newWatch(t)
+	now := time.Now()
+	w.s.Handshake = now
+	w.s.Endpoint = v4
+	m.sources.v4 = []netip.Addr{v4.Addr()}
+	m.sources.v6 = []netip.Addr{v6.Addr()}
+	m.sources.t4, m.sources.t6 = now, now
+	if _, up := m.startup(t.Context(), now); !up {
+		t.Fatal("expected healthy start")
+	}
+	// Network event at t=10s; silent peer should be probed after Keepalive+10s (31s), not 180s.
+	m.notifyNetChange(now.Add(10 * time.Second))
+	if d, up := m.startup(t.Context(), now.Add(20*time.Second)); !up || d > 21*time.Second || len(w.changes) != 0 {
+		t.Fatal("premature switch or wrong delay", d, up, w.changes)
+	}
+	if _, up := m.startup(t.Context(), now.Add(41*time.Second)); up || !slices.Equal(w.changes, []netip.AddrPort{v6}) {
+		t.Fatal("expected switch after silent network change", w.changes)
+	}
+	// If traffic/handshake arrives after network change, connection stays put.
+	w.s.Handshake = now.Add(42 * time.Second)
+	if _, up := m.startup(t.Context(), now.Add(43*time.Second)); !up {
+		t.Fatal("expected recovery")
+	}
+	m.notifyNetChange(now.Add(50 * time.Second))
+	w.s.RX += 256
+	if _, up := m.startup(t.Context(), now.Add(85*time.Second)); !up || len(w.changes) != 1 {
+		t.Fatal("disturbed working peer after RX", w.changes)
+	}
+}
+
+func TestInitialEmptyEndpointAndBackoff(t *testing.T) {
+	m, w := newWatch(t)
+	now := time.Now()
+	w.s.Endpoint = netip.AddrPort{}
+	m.sources.v4 = []netip.Addr{v4.Addr()}
+	m.sources.v6 = []netip.Addr{v6.Addr()}
+	m.sources.t4, m.sources.t6 = now, now
+	// Immediately assigns first candidate when runtime peer has no endpoint.
+	if _, up := m.startup(t.Context(), now); up || !slices.Equal(w.changes, []netip.AddrPort{v4}) {
+		t.Fatal("expected immediate endpoint assignment", w.changes)
+	}
+	// Exhausting all endpoints enters exponential backoff instead of thrashing.
+	if _, up := m.startup(t.Context(), now.Add(30*time.Second)); up || !slices.Equal(w.changes, []netip.AddrPort{v4, v6}) {
+		t.Fatal("expected second candidate", w.changes)
+	}
+	d1, _ := m.startup(t.Context(), now.Add(60*time.Second))
+	if d1 != 5*time.Second {
+		t.Fatalf("expected 5s initial backoff, got %v", d1)
+	}
+	// Next round tries v4 again, then backs off to 10s.
+	m.startup(t.Context(), now.Add(65*time.Second))
+	d2, _ := m.startup(t.Context(), now.Add(95*time.Second))
+	if d2 != 10*time.Second {
+		t.Fatalf("expected 10s backoff, got %v", d2)
+	}
+	// Netlink wakeup resets backoff immediately.
+	m.notifyNetChange(now.Add(96 * time.Second))
+	if d3, _ := m.startup(t.Context(), now.Add(97*time.Second)); d3 != 2*time.Second {
+		t.Fatalf("expected immediate retry after network change, got %v", d3)
+	}
+}
+
+func TestRXWithoutHandshakeBounded(t *testing.T) {
+	m, w := newWatch(t)
+	now := time.Now()
+	w.s.Handshake = now
+	w.s.Endpoint = v4
+	m.sources.v4 = []netip.Addr{v4.Addr()}
+	m.sources.v6 = []netip.Addr{v6.Addr()}
+	m.sources.t4, m.sources.t6 = now, now
+	m.startup(t.Context(), now)
+	// RX within 180s keeps tunnel alive.
+	w.s.RX += 100
+	if _, up := m.startup(t.Context(), now.Add(150*time.Second)); !up {
+		t.Fatal("expected RX within 180s to hold")
+	}
+	// RX past 180s from last handshake cannot extend contact forever.
+	w.s.RX += 100
+	if _, up := m.startup(t.Context(), now.Add(331*time.Second)); up || !slices.Equal(w.changes, []netip.AddrPort{v6}) {
+		t.Fatal("stale handshake with RX should fail over", w.changes)
+	}
+}
+
+func TestHostsCopyOrdersRoutableFirst(t *testing.T) {
+	m, _ := newWatch(t)
+	c := m.c
+	now := time.Now()
+	d := dnsConfig{Peer: c.Peer, Host: c.Host, Port: c.Port, A: []netip.Addr{v4.Addr()}, AAAA: []netip.Addr{v6.Addr()}, Updated4: now, Updated6: now}
+	last := lastGood{Peer: c.Peer, Host: c.Host, Endpoint: v4, Verified: now}
+	// Only IPv6 is routable -> IPv6 must appear before IPv4 in hosts file.
+	b := hostsCopyWithRoutes(nil, c, d, last, now, func(a netip.Addr) bool { return a == v6.Addr() })
+	s := string(b)
+	i6 := strings.Index(s, v6.Addr().String())
+	i4 := strings.Index(s, v4.Addr().String())
+	if i6 < 0 || i4 < 0 || i6 > i4 {
+		t.Fatalf("expected IPv6 before IPv4, got:\n%s", s)
 	}
 }

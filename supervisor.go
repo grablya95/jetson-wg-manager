@@ -10,6 +10,10 @@ type linkSupervisor interface {
 	ensureKeepalive(snapshot) error
 }
 
+type routeChecker interface {
+	hasRoute(snapshot) bool
+}
+
 // Never issue overlapping start jobs or tear down an existing interface.
 // wg-quick is a oneshot: ActiveState=active can outlive a deleted link.
 func recoveryAction(state string, exists, up, owned bool) string {

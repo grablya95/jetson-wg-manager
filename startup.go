@@ -10,12 +10,16 @@ import (
 // One state machine per process. The current endpoint is always tried first.
 // A switch is followed by a full trial window, even on noisy route/DNS events.
 type bootState struct {
-	initialized bool
-	contact     time.Time
-	start       time.Time
-	last        snapshot
-	original    netip.AddrPort
-	tried       []netip.AddrPort
+	initialized     bool
+	contact         time.Time
+	lastHandshakeAt time.Time
+	start           time.Time
+	unroutableSince time.Time
+	netChangedAt    time.Time
+	backoffUntil    time.Time
+	last            snapshot
+	original        netip.AddrPort
+	tried           []netip.AddrPort
 }
 
 func recentHandshake(t, now time.Time) bool {
@@ -23,9 +27,50 @@ func recentHandshake(t, now time.Time) bool {
 	return t.Unix() > 0 && age >= 0 && age <= 180*time.Second
 }
 
+func (m *manager) notifyNetChange(now time.Time) {
+	if m.c.Retry > 0 {
+		m.backoff = m.c.Retry
+	}
+	if !m.retryLink.IsZero() {
+		debounce := now.Add(2 * time.Second)
+		if m.retryLink.After(debounce) {
+			m.retryLink = debounce
+		}
+	}
+	if m.boot.initialized {
+		m.boot.netChangedAt = now
+		m.boot.backoffUntil = time.Time{}
+		if m.boot.contact.IsZero() {
+			m.boot.start = time.Time{}
+			if m.boot.last.Endpoint.IsValid() {
+				m.boot.tried = []netip.AddrPort{m.boot.last.Endpoint}
+			} else {
+				m.boot.tried = nil
+			}
+		}
+	}
+}
+
+func (m *manager) notifyDNSChange() {
+	if m.c.Retry > 0 {
+		m.backoff = m.c.Retry
+	}
+	m.boot.backoffUntil = time.Time{}
+	if m.boot.initialized && m.boot.contact.IsZero() {
+		if m.boot.last.Endpoint.IsValid() {
+			m.boot.tried = []netip.AddrPort{m.boot.last.Endpoint}
+		} else {
+			m.boot.tried = nil
+		}
+	}
+}
+
 func (m *manager) startup(ctx context.Context, now time.Time) (time.Duration, bool) {
 	b := &m.boot
 	c := m.c
+	if m.backoff <= 0 {
+		m.backoff = c.Retry
+	}
 	s, err := m.sys.read()
 	if err != nil {
 		m.note("waiting for WireGuard: %v", err)
@@ -42,7 +87,11 @@ func (m *manager) startup(ctx context.Context, now time.Time) (time.Duration, bo
 	m.retryLink = time.Time{}
 	first := !b.initialized || !s.same(b.last)
 	if first {
-		*b = bootState{initialized: true, start: now, last: s, original: s.Endpoint, tried: []netip.AddrPort{s.Endpoint}}
+		var tried []netip.AddrPort
+		if s.Endpoint.IsValid() {
+			tried = []netip.AddrPort{s.Endpoint}
+		}
+		*b = bootState{initialized: true, start: now, last: s, original: s.Endpoint, tried: tried}
 	}
 	watch := c.Mode == "watchdog"
 	if watch && s.Keepalive == 0 && m.apply && ctx.Err() == nil {
@@ -63,26 +112,86 @@ func (m *manager) startup(ctx context.Context, now time.Time) (time.Duration, bo
 	}
 	if first && valid {
 		age := now.Sub(s.Handshake)
+		if age < 0 && age >= -5*time.Second {
+			age = 0
+		}
 		if age >= 0 && age < limit {
 			b.contact = now.Add(-age)
+			b.lastHandshakeAt = b.contact
 		}
-	} else if valid && (!s.Handshake.Equal(b.last.Handshake) || s.RX > b.last.RX) {
+	} else if valid && !s.Handshake.Equal(b.last.Handshake) {
+		b.contact = now
+		b.lastHandshakeAt = now
+	} else if valid && s.RX > b.last.RX && !b.lastHandshakeAt.IsZero() && now.Sub(b.lastHandshakeAt) < 180*time.Second {
 		b.contact = now
 	}
 	b.last = s
+
+	candidates := m.sources.list(c, s.Endpoint, now)
+	if b.original.IsValid() && !slices.Contains(candidates, b.original) {
+		candidates = append(candidates, b.original)
+	}
+	paths := m.sys.paths(candidates, s)
+
+	unroutable := false
+	if rc, ok := m.sys.(routeChecker); ok && s.Endpoint.IsValid() {
+		unroutable = !rc.hasRoute(s)
+	}
+	if unroutable {
+		if b.unroutableSince.IsZero() {
+			b.unroutableSince = now
+		}
+	} else {
+		b.unroutableSince = time.Time{}
+	}
+
+	fastRouteFailover := !s.Endpoint.IsValid() || (unroutable && now.Sub(b.unroutableSince) >= 2*time.Second && len(paths) > 0)
+	if fastRouteFailover {
+		b.contact = time.Time{}
+		b.start = time.Time{}
+		b.backoffUntil = time.Time{}
+		if s.Endpoint.IsValid() {
+			b.tried = []netip.AddrPort{s.Endpoint}
+		} else {
+			b.tried = nil
+		}
+		if unroutable {
+			m.note("route to %s lost; switching to available alternative", s.Endpoint)
+		}
+	} else if unroutable && len(paths) > 0 {
+		m.note("route to %s unavailable; confirming before failover", s.Endpoint)
+		return min(2*time.Second, c.Retry), false
+	}
+
+	probeWindow := max(c.Trial, s.Keepalive+10*time.Second)
+	if watch && !b.contact.IsZero() && !b.netChangedAt.IsZero() && b.contact.Before(b.netChangedAt) {
+		if now.Sub(b.netChangedAt) >= probeWindow {
+			b.contact = time.Time{}
+			b.start = time.Time{}
+			m.note("no WireGuard reply since network change via %s; probing alternatives", s.Endpoint)
+		}
+	}
+
 	if !b.contact.IsZero() && now.Sub(b.contact) < limit {
 		left := limit - now.Sub(b.contact)
-		if b.original != s.Endpoint || len(b.tried) != 1 {
+		if watch && !b.netChangedAt.IsZero() && b.contact.Before(b.netChangedAt) {
+			if rem := probeWindow - now.Sub(b.netChangedAt); rem > 0 && rem < left {
+				left = rem
+			}
+		}
+		if s.Endpoint.IsValid() && (b.original != s.Endpoint || len(b.tried) != 1) {
 			b.original = s.Endpoint
 			b.tried = []netip.AddrPort{s.Endpoint}
 		}
+		b.backoffUntil = time.Time{}
+		m.backoff = c.Retry
 		m.success(s)
 		if !watch {
 			return 0, true
 		}
 		return min(c.Interval, left), true
 	}
-	if s.Keepalive == 0 && s.TX == 0 && !valid {
+	if s.Endpoint.IsValid() && s.Keepalive == 0 && s.TX == 0 && !valid {
 		m.note("waiting for outbound tunnel traffic; PersistentKeepalive is off")
 		return c.Retry, false
 	}
@@ -90,40 +199,57 @@ func (m *manager) startup(ctx context.Context, now time.Time) (time.Duration, bo
 	if s.Keepalive > 0 && (s.TX == 0 || valid) {
 		window = max(window, s.Keepalive+5*time.Second)
 	}
-	if elapsed := now.Sub(b.start); b.contact.IsZero() && elapsed < window {
-		m.note("waiting for handshake via %s", s.Endpoint)
-		return min(2*time.Second, window-elapsed), false
+	if s.Endpoint.IsValid() && !b.start.IsZero() {
+		if elapsed := now.Sub(b.start); b.contact.IsZero() && elapsed < window {
+			m.note("waiting for handshake via %s", s.Endpoint)
+			return min(2*time.Second, window-elapsed), false
+		}
 	}
-	candidates := m.sources.list(c, s.Endpoint, now)
-	if !slices.Contains(candidates, b.original) {
-		candidates = append(candidates, b.original)
-	}
-	paths := m.sys.paths(candidates, s)
 	if !m.apply || len(paths) == 0 {
 		m.note("waiting for handshake via %s; available alternatives=%d apply=%v", s.Endpoint, len(paths), m.apply)
 		return c.Retry, false
 	}
-	for range 2 {
-		for _, p := range paths {
-			if p.Via != "" || p.Endpoint == s.Endpoint || slices.Contains(b.tried, p.Endpoint) {
-				continue
-			}
-			if ctx.Err() != nil {
-				return c.Retry, false
-			}
-			// The Linux writer also compares handshake and RX immediately before updating.
-			if err := m.sys.set(s, p.Endpoint); err != nil {
-				m.note("endpoint update skipped: %v", err)
-				return c.Retry, false
-			}
-			b.last.Endpoint = p.Endpoint
-			b.contact = time.Time{}
-			b.start = now
-			b.tried = append(b.tried, p.Endpoint)
-			m.note("waiting for handshake after switching to %s", p.Endpoint)
-			return 2 * time.Second, false
+	if !b.backoffUntil.IsZero() {
+		if rem := b.backoffUntil.Sub(now); rem > 0 {
+			return rem, false
 		}
-		b.tried = []netip.AddrPort{s.Endpoint}
+		b.backoffUntil = time.Time{}
+		if s.Endpoint.IsValid() {
+			b.tried = []netip.AddrPort{s.Endpoint}
+		} else {
+			b.tried = nil
+		}
 	}
-	return c.Retry, false
+	for _, p := range paths {
+		if p.Via != "" || p.Endpoint == s.Endpoint || slices.Contains(b.tried, p.Endpoint) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return c.Retry, false
+		}
+		// The Linux writer also compares handshake and RX immediately before updating.
+		if err := m.sys.set(s, p.Endpoint); err != nil {
+			m.note("endpoint update skipped: %v", err)
+			return c.Retry, false
+		}
+		if !b.original.IsValid() {
+			b.original = p.Endpoint
+		}
+		b.last.Endpoint = p.Endpoint
+		b.contact = time.Time{}
+		b.start = now
+		b.unroutableSince = time.Time{}
+		b.tried = append(b.tried, p.Endpoint)
+		m.note("waiting for handshake after switching to %s", p.Endpoint)
+		return 2 * time.Second, false
+	}
+	pause := max(m.backoff, c.Retry)
+	m.backoff = min(2*pause, c.MaxRetry)
+	b.backoffUntil = now.Add(pause)
+	if s.TX > 0 && s.Keepalive > 0 {
+		m.note("no WireGuard handshake via any endpoint; retrying in %v (check UDP connectivity or system clock sync)", pause)
+	} else {
+		m.note("no working endpoint yet; retrying in %v", pause)
+	}
+	return pause, false
 }
