@@ -6,12 +6,30 @@
 
 Нужен Jetson с Linux ARM64, systemd и уже настроенным `/etc/wireguard/wg0.conf`. Оставьте WireGuard на месте. Go на Jetson не нужен.
 
-Скопируйте готовый файл `wg-endpoint-manager-arm64` на Jetson. В папке с файлом выполните
+Откройте терминал на Jetson и выполните одну команду из домашнего каталога
 
 ```bash
-chmod +x wg-endpoint-manager-arm64
-sudo ./wg-endpoint-manager-arm64 -install
+installer=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/install.sh) && sh -c "$installer"
 ```
+
+Если вместо `wget` установлен `curl`, используйте
+
+```bash
+installer=$(curl -fsSL https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/install.sh) && sh -c "$installer"
+```
+
+[Установщик](install.sh) скачает [бинарник ARM64](dist/wg-endpoint-manager-arm64) размером 4,2 МиБ, сверит [SHA-256](dist/SHA256SUMS) и запросит `sudo`. При несовпадении контрольной суммы установка остановится.
+
+<details>
+<summary>Если на Jetson нет интернета</summary>
+
+Скачайте оба файла на другом компьютере и перенесите в одну папку на Jetson. Откройте эту папку в терминале и выполните
+
+```bash
+sha256sum -c SHA256SUMS && chmod +x wg-endpoint-manager-arm64 && sudo ./wg-endpoint-manager-arm64 -install
+```
+
+</details>
 
 Установщик включит автозапуск и сразу запустит менеджер. Работающий `wg0` не перезапускается. Если он выключен, systemd запросит запуск `wg-quick@wg0`.
 
