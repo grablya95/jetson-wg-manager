@@ -1,8 +1,39 @@
 # WG Endpoint Manager для Jetson
 
-**Watchdog запускает WireGuard при включении Jetson и восстанавливает связь после обрыва.** Если `wg0` исчезнет, менеджер снова запросит его запуск. Если интерфейс работает, но сервер перестал отвечать, менеджер попробует другие IPv4 и IPv6 без перезапуска туннеля.
+**Watchdog запускает WireGuard при включении Jetson и восстанавливает связь после обрыва.** Если `wg0` исчезнет, менеджер снова запросит его запуск. Если интерфейс работает, но сервер перестал отвечать или пропал маршрут, менеджер сразу попробует другие IPv4 и IPv6 без перезапуска туннеля.
 
-## Установка или обновление
+## Новый Jetson с нуля (модуль WG + пакеты + менеджер)
+
+Отдельная команда для чистого Jetson без установленного WireGuard. Она ставит `wireguard-tools`, `resolvconf`, при необходимости собирает и загружает модуль ядра `wireguard`, включает `NetworkManager-wait-online`, добавляет резервный NTP (для IPv4/IPv6) и устанавливает `wg-endpoint-manager`
+
+```bash
+setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/setup-jetson.sh) && sh -c "$setup"
+```
+
+Или через `curl`
+
+```bash
+setup=$(curl -fsSL https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/setup-jetson.sh) && sh -c "$setup"
+```
+
+Если `/etc/wireguard/wg0.conf` ещё нет, после установки останется только добавить конфиг и запустить службу
+
+```bash
+sudo nano /etc/wireguard/wg0.conf
+sudo chmod 600 /etc/wireguard/wg0.conf
+sudo systemctl start wg-endpoint-manager
+```
+
+<details>
+<summary>Если конфиг wg0.conf уже лежит файлом на Jetson</summary>
+
+```bash
+setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/setup-jetson.sh) && sh -c "$setup" -- --config /path/to/wg0.conf
+```
+
+</details>
+
+## Установка или обновление менеджера (когда WireGuard уже есть)
 
 Нужен Jetson с Linux ARM64, systemd и уже настроенным `/etc/wireguard/wg0.conf`. Оставьте WireGuard на месте. Go на Jetson не нужен.
 

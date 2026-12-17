@@ -103,6 +103,11 @@ func installService() error {
 	if _, err := os.Stat("/sys/class/net/wg0"); err == nil && exec.Command(systemctl, "is-active", "--quiet", "wg-quick@wg0.service").Run() != nil {
 		return errors.New("wg0 already exists outside active wg-quick@wg0; not starting a second manager")
 	}
+	_, wgConfErr := os.Stat(defaultWG)
+	if wgConfErr != nil && !errors.Is(wgConfErr, os.ErrNotExist) {
+		return wgConfErr
+	}
+	hasWGConf := wgConfErr == nil
 	info, statErr := os.Lstat(defaultConfig)
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
@@ -122,12 +127,15 @@ func installService() error {
 			selected = original
 		}
 	}
-	c, err := parseConfig(selected)
-	if err != nil {
-		return err
-	}
-	if c.WireGuard != defaultWG || c.Interface != "wg0" || c.Mode != "watchdog" || c.target.IsValid() {
-		return errors.New("custom config preserved: for watchdog remove startup_only and set mode: watchdog in config.yaml")
+	var c Config
+	if hasWGConf {
+		c, err = parseConfig(selected)
+		if err != nil {
+			return err
+		}
+		if c.WireGuard != defaultWG || c.Interface != "wg0" || c.Mode != "watchdog" || c.target.IsValid() {
+			return errors.New("custom config preserved: for watchdog remove startup_only and set mode: watchdog in config.yaml")
+		}
 	}
 	serviceExists, err := checkDestination(unitPath, unit)
 	if err != nil {
@@ -174,15 +182,26 @@ func installService() error {
 			return err
 		}
 	}
-	if !dropExists && c.Host != "" {
+	if !dropExists && (!hasWGConf || c.Host != "") {
 		if err = installFile(dropPath, cacheDropIn, 0644); err != nil {
 			return err
 		}
 	}
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", service}, {"restart", service}} {
+	steps := [][]string{{"daemon-reload"}, {"enable", service}}
+	if hasWGConf {
+		steps = append(steps, []string{"restart", service})
+	} else {
+		steps = append(steps, []string{"enable", "wg-quick@wg0.service"})
+	}
+	for _, args := range steps {
 		if err = ctl(args...); err != nil {
 			return fmt.Errorf("systemctl %v: %w", args, err)
 		}
+	}
+	if !hasWGConf {
+		fmt.Println("Watchdog installed and enabled (waiting for /etc/wireguard/wg0.conf).")
+		fmt.Println("Next: create /etc/wireguard/wg0.conf (chmod 600) and run: sudo systemctl start wg-endpoint-manager")
+		return nil
 	}
 	fmt.Println("Watchdog installed and started. Check: journalctl -u wg-endpoint-manager -b -n 20 --no-pager")
 	if c.Host == "" {
