@@ -1,5 +1,5 @@
-# Optional drop-in for wg-endpoint-manager.service only.
-# Read README and confirm the probe with -once before using this.
+# Legacy example for a manual ICMP installation only.
+# The automatic installer already enables -apply. No extra drop-in is needed.
 [Service]
 ExecStart=
 ExecStart=/usr/local/sbin/wg-endpoint-manager -config /etc/wg-endpoint-manager/config.yaml -apply

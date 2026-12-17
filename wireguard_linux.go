@@ -49,23 +49,36 @@ func (l *linuxSystem) read() (snapshot, error) {
 	if d.Type != wgtypes.LinuxKernel {
 		return s, errors.New("only Linux kernel WireGuard is supported")
 	}
-	dest := net.IP(l.c.target.AsSlice())
-	rt, err := nl.RouteGet(dest)
-	if err != nil || len(rt) == 0 || rt[0].LinkIndex != dev.Index || rt[0].Type != unix.RTN_UNICAST {
-		return s, errors.New("tunnel_ip must route to the configured tunnel")
-	}
-	// WireGuard selects the longest matching AllowedIPs entry.
-	best, owner := -1, -1
-	for i, p := range d.Peers {
-		for _, network := range p.AllowedIPs {
-			n, _ := network.Mask.Size()
-			if n > best && network.Contains(dest) {
-				best, owner = n, i
+	owner := -1
+	if l.c.target.IsValid() {
+		dest := net.IP(l.c.target.AsSlice())
+		rt, err := nl.RouteGet(dest)
+		if err != nil || len(rt) == 0 || rt[0].LinkIndex != dev.Index || rt[0].Type != unix.RTN_UNICAST {
+			return s, errors.New("tunnel_ip must route to the configured tunnel")
+		}
+		// WireGuard selects the longest matching AllowedIPs entry.
+		best := -1
+		for i, p := range d.Peers {
+			for _, network := range p.AllowedIPs {
+				n, _ := network.Mask.Size()
+				if n > best && network.Contains(dest) {
+					best, owner = n, i
+				}
 			}
 		}
-	}
-	if owner < 0 || d.Peers[owner].PublicKey != l.c.key {
-		return s, errors.New("configured peer does not own tunnel_ip")
+		if owner < 0 || d.Peers[owner].PublicKey != l.c.key {
+			return s, errors.New("configured peer does not own tunnel_ip")
+		}
+	} else {
+		for i := range d.Peers {
+			if d.Peers[i].PublicKey == l.c.key {
+				owner = i
+				break
+			}
+		}
+		if owner < 0 {
+			return s, errors.New("configured public key not present on interface")
+		}
 	}
 	p := d.Peers[owner]
 	if p.Endpoint == nil {
@@ -75,7 +88,7 @@ func (l *linuxSystem) read() (snapshot, error) {
 	if !a.IsValid() || a.Addr().Zone() != "" || a.Port() == 0 {
 		return s, errors.New("invalid runtime endpoint")
 	}
-	s = snapshot{ID: dev.Index, Local: d.PublicKey.String(), Mark: d.FirewallMark, Endpoint: netip.AddrPortFrom(a.Addr().Unmap(), a.Port()), Handshake: p.LastHandshakeTime, RX: p.ReceiveBytes}
+	s = snapshot{ID: dev.Index, Local: d.PublicKey.String(), Mark: d.FirewallMark, Endpoint: netip.AddrPortFrom(a.Addr().Unmap(), a.Port()), Handshake: p.LastHandshakeTime, RX: p.ReceiveBytes, TX: p.TransmitBytes, Keepalive: p.PersistentKeepaliveInterval}
 	return s, nil
 }
 
@@ -84,7 +97,7 @@ func (l *linuxSystem) set(expect snapshot, ep netip.AddrPort) error {
 	if err != nil {
 		return err
 	}
-	if !s.same(expect) {
+	if !s.same(expect) || !l.c.target.IsValid() && (!s.Handshake.Equal(expect.Handshake) || s.RX > expect.RX) {
 		return errors.New("runtime peer changed; skip write")
 	}
 	client, err := wgctrl.New()

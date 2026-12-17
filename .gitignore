@@ -11,3 +11,5 @@
 /wg-endpoint-manager
 /wg-endpoint-manager-linux-*
 /SHA256SUMS
+/wg-endpoint-manager-arm64
+/dns-cache.yaml

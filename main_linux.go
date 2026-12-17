@@ -87,12 +87,26 @@ func lock(dir string) (*os.File, error) {
 	return f, nil
 }
 func run(ctx context.Context) (err error) {
-	conf := flag.String("config", "/etc/wg-endpoint-manager/config.yaml", "YAML configuration")
+	prepare := flag.Bool("prepare-hosts", false, "prepare the service-local hosts file for wg-quick")
+	install := flag.Bool("install", false, "install and start the systemd startup manager")
+	conf := flag.String("config", defaultConfig, "YAML configuration")
 	apply := flag.Bool("apply", false, "allow live endpoint updates and configured temporary routes")
 	check := flag.Bool("check", false, "parse and validate the configuration offline")
-	once := flag.Bool("once", false, "one read-only ICMP probe; no endpoint or route changes")
+	once := flag.Bool("once", false, "check handshake or perform a configured ICMP probe without changing the peer")
 	cleanup := flag.Bool("cleanup", false, "only clean the single journaled temporary route (requires -apply)")
 	flag.Parse()
+	if *prepare {
+		if flag.NArg() != 0 || flag.NFlag() != 1 {
+			return errors.New("use -prepare-hosts by itself")
+		}
+		return prepareHosts()
+	}
+	if *install {
+		if flag.NArg() != 0 || flag.NFlag() != 1 {
+			return errors.New("use -install by itself")
+		}
+		return installService()
+	}
 	if flag.NArg() > 0 || *check && (*apply || *once) || *once && *apply || *cleanup && !*apply {
 		return errors.New("invalid combination of arguments")
 	}
@@ -113,7 +127,7 @@ func run(ctx context.Context) (err error) {
 		return e
 	}
 	if *check {
-		fmt.Printf("OK interface=%s probe=%s port=%d alternate_uplinks=%v\n", c.Interface, c.target, c.Port, c.Uplinks)
+		fmt.Printf("OK interface=%s startup_only=%t hostname=%s port=%d\n", c.Interface, c.StartupOnly, c.Host, c.Port)
 		return nil
 	}
 	l.c = c
@@ -123,6 +137,12 @@ func run(ctx context.Context) (err error) {
 			return e
 		}
 		log.Printf("interface=%s endpoint=%s last_handshake=%v rx=%d", c.Interface, s.Endpoint, s.Handshake, s.RX)
+		if !c.target.IsValid() {
+			if recentHandshake(s.Handshake, time.Now()) {
+				return nil
+			}
+			return errors.New("no recent WireGuard handshake")
+		}
 		m := manager{sys: l}
 		_, ok, err := m.measure(ctx, s, c.Timeout)
 		if err != nil {
@@ -152,6 +172,24 @@ func run(ctx context.Context) (err error) {
 	}
 	m := manager{c: c, sys: l, apply: *apply, cachePath: state}
 	m.sources.last = readLast(state, c)
+	dnsFile := dnsPath(c)
+	m.sources.saved = loadDNS(dnsFile, c)
+	var seen4, seen6 bool
+	receive := func(a answer) bool {
+		if a.v4 {
+			seen4 = true
+		} else {
+			seen6 = true
+		}
+		now := time.Now()
+		changed := m.sources.update(a, now)
+		if *apply {
+			if e := m.sources.saved.remember(dnsFile, c, a, now); e != nil {
+				log.Printf("DNS config write: %v", e)
+			}
+		}
+		return changed
+	}
 	log.Printf("interface=%s apply=%v startup_only=%v fallback_ips=%v alternate_uplinks=%v", c.Interface, *apply, c.StartupOnly, c.pins, c.Uplinks)
 	events := make(chan struct{}, 1)
 	dns := make(chan answer, 2)
@@ -164,6 +202,27 @@ func run(ctx context.Context) (err error) {
 	for ctx.Err() == nil {
 		delay, up := m.step(ctx)
 		if up && c.StartupOnly {
+			log.Print("connected; no more endpoint changes")
+			if *apply && c.WireGuard == defaultWG && *conf == defaultConfig {
+				if err := os.Remove(hostsFile); err != nil && !os.IsNotExist(err) {
+					log.Printf("temporary hosts cleanup: %v", err)
+				}
+			}
+			// Only finish pending DNS queries. No further peer reads or writes.
+			if *apply && c.Host != "" && c.CacheTTL > 0 {
+				limit := time.NewTimer(5 * time.Second)
+				defer limit.Stop()
+				for !seen4 || !seen6 {
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-limit.C:
+						return nil
+					case a := <-dns:
+						receive(a)
+					}
+				}
+			}
 			return nil
 		}
 		next := time.Now().Add(delay)
@@ -178,7 +237,7 @@ func run(ctx context.Context) (err error) {
 					next = earliest
 				}
 			case a := <-dns:
-				if m.sources.update(a, time.Now()) && !up && next.After(earliest) {
+				if receive(a) && !up && next.After(earliest) {
 					next = earliest
 				}
 			case <-time.After(time.Until(next)):

@@ -1,17 +1,22 @@
 [Unit]
-Description=WireGuard endpoint manager (observe by default)
-After=network.target wg-quick@wg0.service
+Description=WireGuard endpoint manager
+Wants=wg-quick@wg0.service
+After=network.target
+Before=wg-quick@wg0.service
 StartLimitIntervalSec=120
 StartLimitBurst=5
 
 [Service]
 Type=simple
-# Do not pull in wg-quick: starting the observer must not start the VPN.
-ExecStart=/usr/local/sbin/wg-endpoint-manager -config /etc/wg-endpoint-manager/config.yaml
+RemainAfterExit=yes
+ExecStartPre=-/usr/local/sbin/wg-endpoint-manager -prepare-hosts
+ExecStart=/usr/local/sbin/wg-endpoint-manager -config /etc/wg-endpoint-manager/config.yaml -apply
 Restart=on-failure
 RestartSec=10s
 TimeoutStopSec=15s
+ExecStopPost=-/bin/rm -f /run/wg-endpoint-manager/hosts
 UMask=0077
+LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=yes

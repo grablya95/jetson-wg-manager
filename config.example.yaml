@@ -1,5 +1,5 @@
 # Демонстрационный пример. Замените адреса и тестовый публичный ключ из RFC 7748.
-# Без аргумента -apply сеть остаётся в режиме наблюдения.
+# Пример для ручной проверки ICMP. Для автоматической установки оставьте config.template.yaml.
 interface: wg0
 peer_public_key: "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="
 tunnel_ip: "10.23.0.1"    # Должен стабильно отвечать на ICMP внутри wg0.
@@ -10,7 +10,7 @@ fallback_ips:
   - "2001:db8::1"
 
 # false — следить постоянно. true — завершиться после первого успешного ответа.
-startup_only: false
+startup_only: true
 check_interval: 10s
 ping_timeout: 2s
 failed_checks: 3
@@ -21,5 +21,5 @@ dns_refresh: 5m
 cache_ttl: 24h
 
 # [] — только выбор IPv4/IPv6 по системным маршрутам.
-# [eth1, eth0] — разрешить временные маршруты к fallback_ips (см. README).
+# [eth1, eth0] — разрешить временные маршруты к fallback_ips (см. ADVANCED.md).
 alternate_uplinks: []

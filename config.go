@@ -15,7 +15,12 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
+const defaultConfig = "/etc/wg-endpoint-manager/config.yaml"
+const defaultWG = "/etc/wireguard/wg0.conf"
+
 type Config struct {
+	WireGuard string `yaml:"wireguard_config"`
+
 	Interface   string        `yaml:"interface"`
 	Peer        string        `yaml:"peer_public_key"`
 	Probe       string        `yaml:"tunnel_ip"`
@@ -43,13 +48,16 @@ var dnsName = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\
 
 func readConfig(path string) (Config, error) {
 	b, err := os.ReadFile(path)
+	if path == defaultConfig && errors.Is(err, os.ErrNotExist) {
+		return parseConfig([]byte("wireguard_config: " + defaultWG))
+	}
 	if err != nil {
 		return Config{}, err
 	}
 	return parseConfig(b)
 }
 func parseConfig(b []byte) (Config, error) {
-	c := Config{Interval: 10 * time.Second, Timeout: 2 * time.Second, Failures: 3,
+	c := Config{StartupOnly: true, Interval: 10 * time.Second, Timeout: 2 * time.Second, Failures: 3,
 		Trial: 12 * time.Second, Retry: 5 * time.Second, MaxRetry: 30 * time.Second, Refresh: 5 * time.Minute, CacheTTL: 24 * time.Hour}
 	d := yaml.NewDecoder(bytes.NewReader(b))
 	d.KnownFields(true)
@@ -58,6 +66,14 @@ func parseConfig(b []byte) (Config, error) {
 	}
 	if d.Decode(new(any)) != io.EOF {
 		return c, errors.New("expected exactly one YAML document")
+	}
+	if c.WireGuard == "" && c.Interface == "" && c.Host == "" && c.Port == 0 {
+		c.WireGuard = defaultWG
+	}
+	if c.WireGuard != "" {
+		if err := c.importPeer(); err != nil {
+			return c, err
+		}
 	}
 	k, err := wgtypes.ParseKey(c.Peer)
 	if err != nil || k == (wgtypes.Key{}) {
@@ -68,7 +84,9 @@ func parseConfig(b []byte) (Config, error) {
 		return c, errors.New("invalid interface or port")
 	}
 	ip, err := netip.ParseAddr(c.Probe)
-	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+	if c.Probe == "" && c.StartupOnly && c.WireGuard != "" {
+		ip = netip.Addr{}
+	} else if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
 		return c, errors.New("tunnel_ip must be an IPv4 unicast address of the remote peer")
 	}
 	c.target = ip

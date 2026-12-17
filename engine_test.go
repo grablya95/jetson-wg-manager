@@ -210,8 +210,8 @@ func TestConfig(t *testing.T) {
 	if err != nil || len(c.pins) != 2 || c.Timeout != 2*time.Second {
 		t.Fatal(err)
 	}
-	if _, err := readConfig("config.template.yaml"); err == nil {
-		t.Fatal("unfilled template accepted")
+	if !c.StartupOnly {
+		t.Fatal("expected startup_only")
 	}
 	for _, s := range []string{"unknown_field: true", "port: 22", "---\ninterface: wg1"} {
 		if _, err := parseConfig(append(b, []byte("\n"+s)...)); err == nil {

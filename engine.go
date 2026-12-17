@@ -13,7 +13,8 @@ type snapshot struct {
 	ID        int
 	Local     string
 	Endpoint  netip.AddrPort
-	RX        int64
+	RX, TX    int64
+	Keepalive time.Duration
 	Handshake time.Time
 	Mark      int
 }
@@ -48,6 +49,7 @@ type manager struct {
 	backoff     time.Duration
 	message     string
 	noEchoSince time.Time
+	boot        bootState
 }
 
 func (m *manager) note(format string, args ...any) {
@@ -62,7 +64,11 @@ func (m *manager) success(s snapshot) {
 	m.misses = 0
 	m.noEchoSince = time.Time{}
 	m.backoff = m.c.Retry
-	m.note("confirmed tunnel reply via %s", s.Endpoint)
+	if m.c.target.IsValid() {
+		m.note("confirmed tunnel reply via %s", s.Endpoint)
+	} else {
+		m.note("confirmed WireGuard handshake via %s", s.Endpoint)
+	}
 	if !m.apply || m.c.CacheTTL == 0 || !public(s.Endpoint.Addr()) || s.Endpoint.Port() != m.c.Port {
 		return
 	}
@@ -161,6 +167,9 @@ func (m *manager) attempt(ctx context.Context, old snapshot, p path) (bool, erro
 // One failed family never stops the recovery loop. Only one trial can run at a time.
 func (m *manager) step(ctx context.Context) (time.Duration, bool) {
 	c := m.c
+	if c.StartupOnly && !c.target.IsValid() && c.WireGuard != "" {
+		return m.startup(ctx, time.Now())
+	}
 	s, err := m.sys.read()
 	if err != nil {
 		if m.apply && m.sys.activeRoute() {

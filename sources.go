@@ -21,12 +21,19 @@ type lastGood struct {
 }
 
 func atomicWrite(file string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeBytes(file, b)
+}
+func writeBytes(file string, b []byte) error {
 	fd, err := os.CreateTemp(filepath.Dir(file), ".wg-tmp-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(fd.Name())
-	err = json.NewEncoder(fd).Encode(v)
+	_, err = fd.Write(b)
 	if err == nil {
 		err = fd.Sync()
 	}
@@ -72,6 +79,9 @@ func resolve(ctx context.Context, c Config, v4 bool, out chan<- answer) {
 		ips, err := net.DefaultResolver.LookupNetIP(q, family, c.Host+".")
 		cancel()
 		delay := c.Refresh
+		if c.StartupOnly {
+			delay = min(delay, 30*time.Second)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -83,16 +93,19 @@ func resolve(ctx context.Context, c Config, v4 bool, out chan<- answer) {
 			delay = retry
 			retry = min(retry*2, c.MaxRetry)
 			if dns, ok := err.(*net.DNSError); ok && dns.IsNotFound {
-				delay = c.Refresh
+				delay = min(c.Refresh, c.MaxRetry)
 			}
 		} else {
 			retry = c.Retry
 			prior = "ok"
-			select {
-			case out <- answer{v4, ips}:
-			case <-ctx.Done():
-				return
-			}
+		}
+		if err != nil {
+			ips = nil
+		}
+		select {
+		case out <- answer{v4, ips}:
+		case <-ctx.Done():
+			return
 		}
 		select {
 		case <-ctx.Done():
@@ -104,20 +117,15 @@ func resolve(ctx context.Context, c Config, v4 bool, out chan<- answer) {
 
 type sourceList struct {
 	last   lastGood
+	saved  dnsConfig
 	v4, v6 []netip.Addr
 	t4, t6 time.Time
 }
 
 func (s *sourceList) update(a answer, now time.Time) bool {
-	filtered := []netip.Addr{}
-	for _, ip := range a.ips {
-		ip = ip.Unmap()
-		if ip.Is4() == a.v4 && public(ip) && !slices.Contains(filtered, ip) {
-			filtered = append(filtered, ip)
-		}
-		if len(filtered) == 3 {
-			break
-		}
+	filtered := filterDNS(a)
+	if len(filtered) == 0 {
+		return false
 	}
 	ips, stamp := &s.v6, &s.t6
 	if a.v4 {
@@ -150,6 +158,16 @@ func (s sourceList) list(c Config, current netip.AddrPort, now time.Time) []neti
 	if now.Sub(s.t6) < 2*c.Refresh {
 		for _, a := range s.v6 {
 			add(a)
+		}
+	}
+	for _, record := range []struct {
+		ips   []netip.Addr
+		stamp time.Time
+	}{{s.saved.A, s.saved.Updated4}, {s.saved.AAAA, s.saved.Updated6}} {
+		if age := now.Sub(record.stamp); age >= 0 && age < c.CacheTTL {
+			for _, ip := range record.ips {
+				add(ip)
+			}
 		}
 	}
 	// Make the other address family the first recovery attempt.
