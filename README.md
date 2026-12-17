@@ -7,13 +7,13 @@
 Отдельная команда для чистого Jetson без установленного WireGuard. Она ставит `wireguard-tools`, `resolvconf`, при необходимости собирает и загружает модуль ядра `wireguard`, включает `NetworkManager-wait-online`, добавляет резервный NTP (для IPv4/IPv6) и устанавливает `wg-endpoint-manager`
 
 ```bash
-setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/setup-jetson.sh) && sh -c "$setup"
+setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/jetson-wg-manager/main/setup-jetson.sh) && sh -c "$setup"
 ```
 
 Или через `curl`
 
 ```bash
-setup=$(curl -fsSL https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/setup-jetson.sh) && sh -c "$setup"
+setup=$(curl -fsSL https://raw.githubusercontent.com/grablya95/jetson-wg-manager/main/setup-jetson.sh) && sh -c "$setup"
 ```
 
 Если `/etc/wireguard/wg0.conf` ещё нет, после установки останется только добавить конфиг и запустить службу
@@ -28,7 +28,7 @@ sudo systemctl start wg-endpoint-manager
 <summary>Если конфиг wg0.conf уже лежит файлом на Jetson</summary>
 
 ```bash
-setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/setup-jetson.sh) && sh -c "$setup" -- --config /path/to/wg0.conf
+setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/jetson-wg-manager/main/setup-jetson.sh) && sh -c "$setup" -- --config /path/to/wg0.conf
 ```
 
 </details>
@@ -40,13 +40,13 @@ setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/wg-endpoint-man
 Команда одинакова для установки и обновления. Откройте терминал на Jetson и выполните одну команду из домашнего каталога
 
 ```bash
-installer=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/install.sh) && sh -c "$installer"
+installer=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/jetson-wg-manager/main/install.sh) && sh -c "$installer"
 ```
 
 Если вместо `wget` установлен `curl`, используйте
 
 ```bash
-installer=$(curl -fsSL https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/main/install.sh) && sh -c "$installer"
+installer=$(curl -fsSL https://raw.githubusercontent.com/grablya95/jetson-wg-manager/main/install.sh) && sh -c "$installer"
 ```
 
 [Установщик](install.sh) скачает [бинарник ARM64](dist/wg-endpoint-manager-arm64) размером 4,3 МиБ, сверит [SHA-256](dist/SHA256SUMS) и запросит `sudo`. При несовпадении контрольной суммы установка остановится.

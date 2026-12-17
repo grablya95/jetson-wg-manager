@@ -12,7 +12,7 @@ if [ "$#" = 0 ] && [ "$(uname -s)-$(uname -m)" != Linux-aarch64 ]; then
     exit 1
 fi
 name=wg-endpoint-manager-arm64
-url='https://raw.githubusercontent.com/grablya95/wg-endpoint-manager/6e67bef8b17038bb4e5c61dfb74750f0ebc86ef0/dist/wg-endpoint-manager-arm64'
+url='https://raw.githubusercontent.com/grablya95/jetson-wg-manager/6e67bef8b17038bb4e5c61dfb74750f0ebc86ef0/dist/wg-endpoint-manager-arm64'
 sha='b6a185239180e3fbc52e968b0819bd3754665933ee45e9d86de0adecab669874'
 umask 077
 dir=$(mktemp -d "./.wg-install.XXXXXXXX")
