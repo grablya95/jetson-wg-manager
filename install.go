@@ -79,6 +79,32 @@ func previousDefaults(data []byte) bool {
 	return fmt.Sprintf("%x", sha256.Sum256(data)) == "92ba8ca2526c40b70a735ec5392d97b040480083e0a8299ea47abc0fa8d4de90"
 }
 
+// Only the exact service from the preceding watchdog release may be migrated.
+func inspectUnit(path string) (exists bool, legacy []byte, err error) {
+	exists, err = checkDestination(path, unit)
+	if err == nil {
+		return exists, nil, nil
+	}
+	info, statErr := os.Lstat(path)
+	if statErr != nil || !info.Mode().IsRegular() {
+		return false, nil, err
+	}
+	data, e := os.ReadFile(path)
+	if e != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != "ec583f744e1155228b520c3acea3f829201b204e0e03d475d3f3d1c92d36167c" {
+		return false, nil, err
+	}
+	return true, data, nil
+}
+
+func saveUnitBackup(path string, legacy []byte) error {
+	backup := path + ".pre-upgrade"
+	exists, err := checkDestination(backup, legacy)
+	if exists || err != nil {
+		return err
+	}
+	return installFile(backup, legacy, 0644)
+}
+
 func installService() error {
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		return errors.New("run with sudo on Linux")
@@ -137,7 +163,7 @@ func installService() error {
 			return errors.New("custom config preserved: for watchdog remove startup_only and set mode: watchdog in config.yaml")
 		}
 	}
-	serviceExists, err := checkDestination(unitPath, unit)
+	serviceExists, legacy, err := inspectUnit(unitPath)
 	if err != nil {
 		return err
 	}
@@ -145,12 +171,22 @@ func installService() error {
 	if err != nil {
 		return err
 	}
-	if _, err = os.Lstat(executable); err == nil && !serviceExists {
+	info, err = os.Lstat(executable)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil && (!serviceExists || !info.Mode().IsRegular()) {
 		return fmt.Errorf("existing program at %s; review before installing", executable)
 	}
 	binary, err := os.ReadFile("/proc/self/exe")
 	if err != nil {
 		return err
+	}
+	if legacy != nil {
+		if err := saveUnitBackup(unitPath, legacy); err != nil {
+			return err
+		}
+		fmt.Println("Saved previous service:", unitPath+".pre-upgrade")
 	}
 	if previousDefaults(original) {
 		backup := defaultConfig + ".pre-watchdog"
@@ -177,7 +213,7 @@ func installService() error {
 			return err
 		}
 	}
-	if !serviceExists {
+	if !serviceExists || legacy != nil {
 		if err = installFile(unitPath, unit, 0644); err != nil {
 			return err
 		}

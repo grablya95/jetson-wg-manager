@@ -97,12 +97,22 @@ func (l *linuxSystem) read() (snapshot, error) {
 	return s, nil
 }
 
-func (l *linuxSystem) hasRoute(s snapshot) bool {
-	if !s.Endpoint.IsValid() {
-		return false
+func (l *linuxSystem) routeTo(s snapshot) (endpointRoute, bool) {
+	routes, err := nl.RouteGetWithOptions(net.IP(s.Endpoint.Addr().AsSlice()), &nl.RouteGetOptions{Mark: uint32(s.Mark)})
+	if err != nil {
+		return endpointRoute{}, errors.Is(err, unix.ENETUNREACH) || errors.Is(err, unix.EHOSTUNREACH)
 	}
-	idx := lookup(s.Endpoint.Addr(), s.Mark)
-	return idx > 0 && idx != s.ID
+	if len(routes) == 0 {
+		return endpointRoute{}, false
+	}
+	r := routes[0]
+	if r.Type != unix.RTN_UNICAST || r.LinkIndex == s.ID {
+		return endpointRoute{}, true
+	}
+	if r.LinkIndex <= 0 {
+		return endpointRoute{}, false
+	}
+	return endpointRoute{Index: r.LinkIndex, Gateway: addr(r.Gw), Source: addr(r.Src)}, true
 }
 
 func (l *linuxSystem) set(expect snapshot, ep netip.AddrPort) error {

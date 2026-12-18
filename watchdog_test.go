@@ -14,6 +14,8 @@ type watchedFake struct {
 	*fake
 	starts, keepalives int
 	routable           func(netip.AddrPort) bool
+	routeIndex         int
+	unknownRoute       bool
 }
 
 func (w *watchedFake) ensureLink(context.Context) error { w.starts++; return nil }
@@ -22,11 +24,14 @@ func (w *watchedFake) ensureKeepalive(s snapshot) error {
 	w.s.Keepalive = 25 * time.Second
 	return nil
 }
-func (w *watchedFake) hasRoute(s snapshot) bool {
-	if w.routable != nil {
-		return w.routable(s.Endpoint)
+func (w *watchedFake) routeTo(s snapshot) (endpointRoute, bool) {
+	if w.unknownRoute {
+		return endpointRoute{}, false
 	}
-	return s.Endpoint.IsValid()
+	if w.routable != nil && !w.routable(s.Endpoint) {
+		return endpointRoute{}, true
+	}
+	return endpointRoute{Index: w.routeIndex + 1}, true
 }
 func (w *watchedFake) paths(candidates []netip.AddrPort, s snapshot) []path {
 	var ps []path
@@ -227,7 +232,8 @@ func TestNetworkChangeFastProbe(t *testing.T) {
 		t.Fatal("expected healthy start")
 	}
 	// Network event at t=10s; silent peer should be probed after Keepalive+10s (31s), not 180s.
-	m.notifyNetChange(now.Add(10 * time.Second))
+	w.routeIndex++
+	m.startup(t.Context(), now.Add(10*time.Second))
 	if d, up := m.startup(t.Context(), now.Add(20*time.Second)); !up || d > 21*time.Second || len(w.changes) != 0 {
 		t.Fatal("premature switch or wrong delay", d, up, w.changes)
 	}
@@ -239,7 +245,8 @@ func TestNetworkChangeFastProbe(t *testing.T) {
 	if _, up := m.startup(t.Context(), now.Add(43*time.Second)); !up {
 		t.Fatal("expected recovery")
 	}
-	m.notifyNetChange(now.Add(50 * time.Second))
+	w.routeIndex++
+	m.startup(t.Context(), now.Add(50*time.Second))
 	w.s.RX += 256
 	if _, up := m.startup(t.Context(), now.Add(85*time.Second)); !up || len(w.changes) != 1 {
 		t.Fatal("disturbed working peer after RX", w.changes)
@@ -271,8 +278,8 @@ func TestInitialEmptyEndpointAndBackoff(t *testing.T) {
 	if d2 != 10*time.Second {
 		t.Fatalf("expected 10s backoff, got %v", d2)
 	}
-	// Netlink wakeup resets backoff immediately.
-	m.notifyNetChange(now.Add(96 * time.Second))
+	// Actual path changes can end a pause between rounds.
+	w.routeIndex++
 	if d3, _ := m.startup(t.Context(), now.Add(97*time.Second)); d3 != 2*time.Second {
 		t.Fatalf("expected immediate retry after network change, got %v", d3)
 	}
@@ -312,5 +319,72 @@ func TestHostsCopyOrdersRoutableFirst(t *testing.T) {
 	i4 := strings.Index(s, v4.Addr().String())
 	if i6 < 0 || i4 < 0 || i6 > i4 {
 		t.Fatalf("expected IPv6 before IPv4, got:\n%s", s)
+	}
+}
+
+func TestEventStormPreservesTrial(t *testing.T) {
+	m, w := newWatch(t)
+	now := time.Now()
+	w.s.TX = 148
+	m.sources.v4 = []netip.Addr{v4.Addr()}
+	m.sources.v6 = []netip.Addr{v6.Addr()}
+	m.sources.t4, m.sources.t6 = now, now
+	for sec := 0; sec < 24; sec++ {
+		// Even a new gateway and DNS refresh may not abort a trial.
+		w.routeIndex++
+		m.notifyDNSChange()
+		m.startup(t.Context(), now.Add(time.Duration(sec)*time.Second))
+		if len(w.changes) != sec/12 {
+			t.Fatal(sec, w.changes)
+		}
+	}
+}
+func TestUnrelatedEventsAndLookupErrors(t *testing.T) {
+	m, w := newWatch(t)
+	now := time.Now()
+	w.s.Handshake = now
+	m.sources.v6 = []netip.Addr{v6.Addr()}
+	m.sources.t6 = now
+	for sec := 0; sec < 180; sec++ {
+		// Netlink can wake the loop without changing the selected path.
+		w.unknownRoute = sec >= 8 && sec < 50
+		if _, ok := m.startup(t.Context(), now.Add(time.Duration(sec)*time.Second)); !ok || len(w.changes) != 0 {
+			t.Fatal(sec, w.changes)
+		}
+	}
+}
+func TestOldUnitMigration(t *testing.T) {
+	path := t.TempDir() + "/manager.service"
+	old := strings.Replace(string(unit), "Type=simple\n", "Type=simple\nRemainAfterExit=yes\n", 1)
+	write := func(name, value string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(value), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(path, old)
+	ok, legacy, err := inspectUnit(path)
+	if !ok || err != nil || string(legacy) != old {
+		t.Fatal("old unit", err)
+	}
+	for range 2 {
+		if err := saveUnitBackup(path, legacy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, err := os.ReadFile(path + ".pre-upgrade"); err != nil || string(b) != old {
+		t.Fatal("backup", err)
+	}
+	write(path+".pre-upgrade", "custom")
+	if saveUnitBackup(path, legacy) == nil {
+		t.Fatal("overwrote custom backup")
+	}
+	write(path, old+"# custom\n")
+	if _, _, err := inspectUnit(path); err == nil {
+		t.Fatal("accepted custom unit")
+	}
+	write(path, string(unit))
+	if ok, prev, err := inspectUnit(path); !ok || prev != nil || err != nil {
+		t.Fatal("reinstall", err)
 	}
 }

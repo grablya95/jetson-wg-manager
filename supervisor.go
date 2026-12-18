@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net/netip"
 	"time"
 )
 
@@ -10,8 +11,13 @@ type linkSupervisor interface {
 	ensureKeepalive(snapshot) error
 }
 
+// Only a successful lookup or a definite unreachable result is authoritative.
+type endpointRoute struct {
+	Index           int
+	Gateway, Source netip.Addr
+}
 type routeChecker interface {
-	hasRoute(snapshot) bool
+	routeTo(snapshot) (endpointRoute, bool)
 }
 
 // Never issue overlapping start jobs or tear down an existing interface.

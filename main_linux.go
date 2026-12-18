@@ -235,11 +235,14 @@ func run(ctx context.Context) (err error) {
 		earliest := time.Now().Add(min(c.Retry, 3*time.Second))
 	wait:
 		for ctx.Err() == nil {
+			if !time.Now().Before(next) {
+				break wait
+			}
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-events:
-				m.notifyNetChange(time.Now())
+				// An event only wakes the monitor. Re-evaluate the actual endpoint route.
 				if next.After(earliest) {
 					next = earliest
 				}

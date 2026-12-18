@@ -16,6 +16,8 @@ type bootState struct {
 	start           time.Time
 	unroutableSince time.Time
 	netChangedAt    time.Time
+	route           endpointRoute
+	routeKnown      bool
 	backoffUntil    time.Time
 	last            snapshot
 	original        netip.AddrPort
@@ -27,42 +29,35 @@ func recentHandshake(t, now time.Time) bool {
 	return t.Unix() > 0 && age >= 0 && age <= 180*time.Second
 }
 
-func (m *manager) notifyNetChange(now time.Time) {
-	if m.c.Retry > 0 {
-		m.backoff = m.c.Retry
-	}
-	if !m.retryLink.IsZero() {
-		debounce := now.Add(2 * time.Second)
-		if m.retryLink.After(debounce) {
-			m.retryLink = debounce
-		}
-	}
-	if m.boot.initialized {
-		m.boot.netChangedAt = now
+// A notification must never truncate an in-flight trial or erase its history.
+func (m *manager) notifyDNSChange() {
+	m.backoff = m.c.Retry
+	if !m.boot.backoffUntil.IsZero() {
 		m.boot.backoffUntil = time.Time{}
-		if m.boot.contact.IsZero() {
-			m.boot.start = time.Time{}
-			if m.boot.last.Endpoint.IsValid() {
-				m.boot.tried = []netip.AddrPort{m.boot.last.Endpoint}
-			} else {
-				m.boot.tried = nil
-			}
-		}
+		m.boot.tried = nil
 	}
 }
 
-func (m *manager) notifyDNSChange() {
-	if m.c.Retry > 0 {
-		m.backoff = m.c.Retry
+func (m *manager) checkRoute(s snapshot, now time.Time) bool {
+	b := &m.boot
+	rc, ok := m.sys.(routeChecker)
+	if !ok || !s.Endpoint.IsValid() {
+		return false
 	}
-	m.boot.backoffUntil = time.Time{}
-	if m.boot.initialized && m.boot.contact.IsZero() {
-		if m.boot.last.Endpoint.IsValid() {
-			m.boot.tried = []netip.AddrPort{m.boot.last.Endpoint}
-		} else {
-			m.boot.tried = nil
+	route, known := rc.routeTo(s)
+	if !known {
+		b.unroutableSince = time.Time{}
+		return false
+	}
+	if b.routeKnown && route != b.route && route.Index > 0 {
+		// Only an actual change of path to this peer can shorten a healthy timeout.
+		if !b.contact.IsZero() && b.contact.Before(now) && (b.netChangedAt.IsZero() || !b.contact.Before(b.netChangedAt)) {
+			b.netChangedAt = now
 		}
+		m.notifyDNSChange()
 	}
+	b.route, b.routeKnown = route, true
+	return route.Index == 0
 }
 
 func (m *manager) startup(ctx context.Context, now time.Time) (time.Duration, bool) {
@@ -133,10 +128,7 @@ func (m *manager) startup(ctx context.Context, now time.Time) (time.Duration, bo
 	}
 	paths := m.sys.paths(candidates, s)
 
-	unroutable := false
-	if rc, ok := m.sys.(routeChecker); ok && s.Endpoint.IsValid() {
-		unroutable = !rc.hasRoute(s)
-	}
+	unroutable := m.checkRoute(s, now)
 	if unroutable {
 		if b.unroutableSince.IsZero() {
 			b.unroutableSince = now
@@ -236,6 +228,8 @@ func (m *manager) startup(ctx context.Context, now time.Time) (time.Duration, bo
 			b.original = p.Endpoint
 		}
 		b.last.Endpoint = p.Endpoint
+		b.routeKnown = false
+		b.netChangedAt = time.Time{}
 		b.contact = time.Time{}
 		b.start = now
 		b.unroutableSince = time.Time{}
