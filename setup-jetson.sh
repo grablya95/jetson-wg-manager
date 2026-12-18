@@ -1,6 +1,6 @@
 #!/bin/sh
 # Bootstrap a fresh NVIDIA Jetson (Linux ARM64) with WireGuard kernel module,
-# wireguard-tools, resolvconf, IPv6-capable NTP fallback, and wg-endpoint-manager.
+# wireguard-tools, resolvconf, dual-stack NTP, and wg-endpoint-manager.
 # After running, only /etc/wireguard/wg0.conf needs to be added (or pass --config FILE).
 set -eu
 
@@ -16,20 +16,25 @@ MANAGER_URL='https://raw.githubusercontent.com/grablya95/jetson-wg-manager/6e67b
 MANAGER_SHA='b6a185239180e3fbc52e968b0819bd3754665933ee45e9d86de0adecab669874'
 
 CONFIG_SRC=""
+TIME_ONLY=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --time-only)
+            TIME_ONLY=1
+            shift
+            ;;
         --config)
             [ "$#" -ge 2 ] || { echo "Missing file after --config" >&2; exit 2; }
             CONFIG_SRC="$2"
             shift 2
             ;;
         -h|--help)
-            echo "Usage: sh setup-jetson.sh [--config /path/to/wg0.conf]"
+            echo "Usage: sh setup-jetson.sh [--config /path/to/wg0.conf | --time-only]"
             exit 0
             ;;
         *)
             echo "Unknown argument: $1" >&2
-            echo "Usage: sh setup-jetson.sh [--config /path/to/wg0.conf]" >&2
+            echo "Usage: sh setup-jetson.sh [--config /path/to/wg0.conf | --time-only]" >&2
             exit 2
             ;;
     esac
@@ -69,6 +74,70 @@ root_sh() {
         sudo sh -eu -c "$1"
     fi
 }
+
+configure_time() {
+    if ! systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+        echo "systemd-timesyncd unavailable. Skipping time setup." >&2
+        return 1
+    fi
+    if systemctl is-active --quiet chrony.service chronyd.service ntp.service ntpsec.service openntpd.service; then
+        echo "Another time daemon is running. Skipping time setup." >&2
+        return 1
+    fi
+    root_sh '
+unit=systemd-timesyncd.service
+dir=/etc/systemd/timesyncd.conf.d
+file=$dir/60-dual-stack-ntp.conf
+old="2606:4700:f1::1 162.159.200.1 2606:4700:f1::123"
+servers="$old 162.159.200.123"
+mkdir -p -m 0755 "$dir"
+tmp=$(mktemp "$dir/.wg-ntp.XXXXXXXX")
+trap '\''rm -f "$tmp"'\'' EXIT
+trap '\''exit 1'\'' HUP INT TERM
+if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+    echo "Unexpected file type: $file" >&2
+    exit 1
+fi
+write_config() {
+    printf "[Time]\nNTP=\nNTP=%s\n" "$1" > "$tmp"
+    chmod 0644 "$tmp"
+}
+write_config "$servers"
+changed=no
+if ! cmp -s "$tmp" "$file"; then
+    if [ -f "$file" ]; then
+        write_config "$old"
+        if ! cmp -s "$tmp" "$file"; then
+            echo "Custom NTP settings preserved. Review $file" >&2
+            exit 1
+        fi
+        backup="$file.pre-update"
+        if [ -L "$backup" ] || { [ -e "$backup" ] && ! cmp -s "$backup" "$file"; }; then
+            echo "Review existing backup: $backup" >&2
+            exit 1
+        fi
+        if [ ! -e "$backup" ]; then cp -p "$file" "$backup"; fi
+        write_config "$servers"
+    fi
+    mv -f "$tmp" "$file"
+    changed=yes
+fi
+if ! systemctl is-enabled --quiet "$unit"; then systemctl enable "$unit"; fi
+if [ "$changed" = yes ]; then
+    systemctl restart "$unit"
+else
+    systemctl start "$unit"
+fi
+systemctl is-active --quiet "$unit"
+echo "NTP configured in $file (changed=$changed). Check synchronization with timedatectl."
+'
+}
+
+if [ "$TIME_ONLY" = 1 ]; then
+    [ -z "$CONFIG_SRC" ] || die "--time-only cannot be combined with --config"
+    configure_time
+    exit 0
+fi
 
 log "Preparing wg-endpoint-manager binary"
 umask 077
@@ -146,7 +215,7 @@ if ! lsmod | grep -q '^wireguard' && [ ! -d /sys/module/wireguard ]; then
     die "wireguard kernel module failed to load"
 fi
 
-log "Configuring module autoload, NetworkManager wait-online, and NTP fallback"
+log "Configuring module autoload, NetworkManager wait-online, and dual-stack NTP"
 root_sh '
 if [ -d /etc/modules-load.d ] && [ ! -f /etc/modules-load.d/wireguard.conf ]; then
     printf "wireguard\n" > /etc/modules-load.d/wireguard.conf
@@ -154,15 +223,11 @@ fi
 if systemctl cat NetworkManager-wait-online.service >/dev/null 2>&1; then
     systemctl enable NetworkManager-wait-online.service >/dev/null 2>&1 || true
 fi
-if systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
-    mkdir -p /etc/systemd/timesyncd.conf.d
-    if [ ! -f /etc/systemd/timesyncd.conf.d/10-wireguard-ntp.conf ]; then
-        printf "[Time]\nFallbackNTP=time.cloudflare.com 2.pool.ntp.org\n" > /etc/systemd/timesyncd.conf.d/10-wireguard-ntp.conf
-        systemctl restart systemd-timesyncd >/dev/null 2>&1 || true
-    fi
-fi
 install -d -m 700 /etc/wireguard
 '
+if ! configure_time; then
+    echo "Time setup incomplete. Check your NTP service before relying on unattended boot." >&2
+fi
 
 if [ -n "$CONFIG_SRC" ]; then
     log "Installing WireGuard config to /etc/wireguard/wg0.conf"

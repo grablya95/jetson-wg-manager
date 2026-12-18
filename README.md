@@ -4,7 +4,7 @@
 
 ## Новый Jetson с нуля (модуль WG + пакеты + менеджер)
 
-Отдельная команда для чистого Jetson без установленного WireGuard. Она ставит `wireguard-tools`, `resolvconf`, при необходимости собирает и загружает модуль ядра `wireguard`, включает `NetworkManager-wait-online`, добавляет резервный NTP (для IPv4/IPv6) и устанавливает `wg-endpoint-manager`
+Отдельная команда для чистого Jetson без установленного WireGuard. Она ставит `wireguard-tools`, `resolvconf`, при необходимости собирает и загружает модуль ядра `wireguard`, включает `NetworkManager-wait-online`, настраивает синхронизацию времени через IPv6 и IPv4 и устанавливает `wg-endpoint-manager`
 
 ```bash
 setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/jetson-wg-manager/main/setup-jetson.sh) && sh -c "$setup"
@@ -32,6 +32,34 @@ setup=$(wget -nv -O- https://raw.githubusercontent.com/grablya95/jetson-wg-manag
 ```
 
 </details>
+
+## Синхронизация времени на уже настроенном Jetson
+
+Если часы после выключения питания отстают, сервер WireGuard может отклонять новые рукопожатия. На Jetson с `systemd-timesyncd` выполните команду один раз. Она обновляет только настройки времени. Установщик `install.sh` сам их не меняет.
+
+```bash
+setup=$(curl -fsSL https://raw.githubusercontent.com/grablya95/jetson-wg-manager/main/setup-jetson.sh) && sh -c "$setup" -- --time-only
+```
+
+При установке с нуля через `setup-jetson.sh` этот шаг уже включён. Файл `/etc/systemd/timesyncd.conf.d/60-dual-stack-ntp.conf` задаёт основной список [серверов Cloudflare](https://developers.cloudflare.com/time-services/ntp/usage/) без обращения к DNS. Служба пробует адреса по очереди через UDP 123. Нужен доступ хотя бы к одному из них.
+
+```ini
+[Time]
+NTP=
+NTP=2606:4700:f1::1 162.159.200.1 2606:4700:f1::123 162.159.200.123
+```
+
+Пустая строка `NTP=` сбрасывает основной список из более ранних файлов. Если вы используете собственный NTP, проверьте эти настройки перед запуском. Скрипт сохраняет прежний стандартный файл с тремя адресами в `60-dual-stack-ntp.conf.pre-update`. При другом содержимом этого файла или активной альтернативной службе времени скрипт пропустит настройку и сообщит об этом.
+
+Проверьте результат после появления интернета.
+
+```bash
+timedatectl status
+journalctl -b -u systemd-timesyncd --no-pager -n 10
+sudo wg show wg0 latest-handshakes
+```
+
+Проверьте, что часы синхронизированы и в журнале есть ответ сервера времени. При недоступности UDP 123 служба может работать без синхронизации.
 
 ## Установка или обновление менеджера (когда WireGuard уже есть)
 
