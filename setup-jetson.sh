@@ -4,23 +4,24 @@
 # After running, only /etc/wireguard/wg0.conf needs to be added (or pass --config FILE).
 set -eu
 
-WG_COMPAT_URL="${WG_COMPAT_URL:-https://git.zx2c4.com/wireguard-linux-compat}"
-WG_TOOLS_URL="${WG_TOOLS_URL:-https://git.zx2c4.com/wireguard-tools}"
-WG_SRC_DIR="${WG_SRC_DIR:-/usr/src/wireguard-linux-compat}"
-WG_TOOLS_SRC_DIR="${WG_TOOLS_SRC_DIR:-/usr/src/wireguard-tools}"
-KERNEL_RELEASE="${KERNEL_RELEASE:-$(uname -r)}"
-KERNEL_BUILD_DIR="${KERNEL_BUILD_DIR:-/lib/modules/${KERNEL_RELEASE}/build}"
+KERNEL_RELEASE=$(uname -r)
+KERNEL_BUILD_DIR="/lib/modules/$KERNEL_RELEASE/build"
 
 MANAGER_NAME="wg-endpoint-manager-arm64"
-MANAGER_URL='https://raw.githubusercontent.com/grablya95/jetson-wg-manager/6e67bef8b17038bb4e5c61dfb74750f0ebc86ef0/dist/wg-endpoint-manager-arm64'
-MANAGER_SHA='b6a185239180e3fbc52e968b0819bd3754665933ee45e9d86de0adecab669874'
+MANAGER_URL='https://raw.githubusercontent.com/grablya95/jetson-wg-manager/05ebfdfefdb3bb93c72bde2ec52e5630c4ede9eb/dist/wg-endpoint-manager-arm64'
+MANAGER_SHA='9e51f0ef9eec88d283c63575f7a5eaca553df485b39442831598f11648f6c04d'
 
 CONFIG_SRC=""
 TIME_ONLY=0
+REPLACE_CONFIG=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --time-only)
             TIME_ONLY=1
+            shift
+            ;;
+        --replace-config)
+            REPLACE_CONFIG=1
             shift
             ;;
         --config)
@@ -29,12 +30,12 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: sh setup-jetson.sh [--config /path/to/wg0.conf | --time-only]"
+            echo "Usage: sh setup-jetson.sh [--config /path/to/wg0.conf [--replace-config] | --time-only]"
             exit 0
             ;;
         *)
             echo "Unknown argument: $1" >&2
-            echo "Usage: sh setup-jetson.sh [--config /path/to/wg0.conf | --time-only]" >&2
+            echo "Usage: sh setup-jetson.sh [--config /path/to/wg0.conf [--replace-config] | --time-only]" >&2
             exit 2
             ;;
     esac
@@ -133,11 +134,65 @@ echo "NTP configured in $file (changed=$changed). Check synchronization with tim
 '
 }
 
+if [ "$REPLACE_CONFIG" = 1 ] && [ -z "$CONFIG_SRC" ]; then
+    die "--replace-config requires --config FILE"
+fi
+
 if [ "$TIME_ONLY" = 1 ]; then
     [ -z "$CONFIG_SRC" ] || die "--time-only cannot be combined with --config"
     configure_time
     exit 0
 fi
+
+# Protect installed keys before any package or service changes.
+if [ -n "$CONFIG_SRC" ]; then
+    if run_root test -L /etc/wireguard/wg0.conf; then die "Refusing symlink wg0.conf"; fi
+    if run_root test -e /etc/wireguard/wg0.conf; then
+        run_root test -f /etc/wireguard/wg0.conf || die "Expected regular wg0.conf"
+        if run_root cmp -s -- "$CONFIG_SRC" /etc/wireguard/wg0.conf; then
+            CONFIG_SRC=""
+        else
+            [ "$REPLACE_CONFIG" = 1 ] || die "Existing wg0.conf differs. Use --replace-config only for an intentional replacement."
+            [ ! -e /sys/class/net/wg0 ] || die "Refusing to replace configuration of a live wg0"
+        fi
+    fi
+fi
+
+# Always use new, root-owned build directories. Never reset an existing checkout.
+build_wireguard() {
+    run_root sh -eu -c '
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get install -y --no-install-recommends build-essential libelf-dev pkg-config git
+        dir=$(mktemp -d /var/tmp/wg-build.XXXXXXXX)
+        trap '\''rm -rf -- "$dir"'\'' EXIT
+        trap '\''exit 1'\'' HUP INT TERM
+        case "$1" in
+          tools)
+            repo=wireguard-tools
+            tag=v1.0.20260223
+            commit=49ce333da02056ae7b22ee2aeb6afe8aaed79b19 ;;
+          compat)
+            repo=wireguard-linux-compat
+            tag=v1.0.20220627
+            commit=18fbcd68a35a892527345dc5679d0b2d860ee004 ;;
+          *) exit 2 ;;
+        esac
+        git clone --depth=1 --branch "$tag" --no-checkout "https://github.com/WireGuard/$repo.git" "$dir/source"
+        cd "$dir/source"
+        [ "$(git rev-parse HEAD)" = "$commit" ] || { echo "Unexpected source revision for $repo" >&2; exit 1; }
+        git checkout --detach "$commit"
+        if [ "$1" = tools ]; then
+            make -C src -j"$(nproc)" WITH_WGQUICK=yes WITH_SYSTEMDUNITS=yes PREFIX=/usr
+            make -C src WITH_WGQUICK=yes WITH_SYSTEMDUNITS=yes PREFIX=/usr SYSCONFDIR=/etc SYSTEMDUNITDIR=/lib/systemd/system install
+            systemctl daemon-reload
+        else
+            make -C "$2" -j"$(nproc)" M="$dir/source/src" modules
+            make -C "$2" M="$dir/source/src" modules_install
+            depmod -a "$3"
+            modprobe wireguard
+        fi
+    ' sh "$1" "$KERNEL_BUILD_DIR" "$KERNEL_RELEASE"
+}
 
 log "Preparing wg-endpoint-manager binary"
 umask 077
@@ -156,33 +211,25 @@ fi
 (cd "$TMP_DIR" && printf '%s  %s\n' "$MANAGER_SHA" "$MANAGER_NAME" | sha256sum -c -)
 chmod 755 "$TMP_DIR/$MANAGER_NAME"
 
-log "Installing system packages (wireguard-tools, resolvconf)"
-command -v apt-get >/dev/null 2>&1 || die "apt-get not found; this script expects Ubuntu/Debian."
+# Reuse the distribution's installed packages and avoid unrelated upgrades.
+command -v apt-get >/dev/null 2>&1 || die "Ubuntu/Debian is required."
 root_sh '
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends iproute2 ca-certificates resolvconf wget curl
-if apt-cache show wireguard-tools >/dev/null 2>&1; then
-    apt-get install -y --no-install-recommends wireguard-tools
+set --
+command -v ip >/dev/null 2>&1 || set -- "$@" iproute2
+command -v resolvconf >/dev/null 2>&1 || set -- "$@" resolvconf
+if [ "$#" -gt 0 ] || ! command -v wg >/dev/null 2>&1 || ! command -v wg-quick >/dev/null 2>&1; then
+    apt-get update
+    if ! command -v wg >/dev/null 2>&1 && apt-cache show wireguard-tools >/dev/null 2>&1; then
+        set -- "$@" wireguard-tools
+    fi
+    if [ "$#" -gt 0 ]; then apt-get install -y --no-install-recommends "$@"; fi
 fi
 '
 
 if ! command -v wg >/dev/null 2>&1 || ! command -v wg-quick >/dev/null 2>&1 || ! systemctl cat wg-quick@wg0.service >/dev/null 2>&1; then
-    log "Building wireguard-tools from source"
-    root_sh "
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get install -y --no-install-recommends build-essential pkg-config git
-    if [ -d '$WG_TOOLS_SRC_DIR/.git' ]; then
-        git -C '$WG_TOOLS_SRC_DIR' fetch --depth=1 origin
-        git -C '$WG_TOOLS_SRC_DIR' reset --hard FETCH_HEAD
-    else
-        rm -rf '$WG_TOOLS_SRC_DIR'
-        git clone --depth=1 '$WG_TOOLS_URL' '$WG_TOOLS_SRC_DIR'
-    fi
-    make -C '$WG_TOOLS_SRC_DIR/src' -j\"\$(nproc)\" WITH_WGQUICK=yes WITH_SYSTEMDUNITS=yes
-    make -C '$WG_TOOLS_SRC_DIR/src' WITH_WGQUICK=yes WITH_SYSTEMDUNITS=yes PREFIX=/usr SYSCONFDIR=/etc SYSTEMDUNITDIR=/lib/systemd/system install
-    systemctl daemon-reload
-    "
+    log "Building pinned wireguard-tools from source"
+    build_wireguard tools
 fi
 
 command -v wg >/dev/null 2>&1 || die "wg binary is missing after installation"
@@ -193,22 +240,8 @@ if ! run_root modprobe wireguard 2>/dev/null && [ ! -d /sys/module/wireguard ]; 
     [ -d "$KERNEL_BUILD_DIR" ] && [ -f "$KERNEL_BUILD_DIR/Makefile" ] || \
         die "Kernel build headers not found in $KERNEL_BUILD_DIR. Install matching Jetson kernel headers first."
 
-    log "Building wireguard-linux-compat kernel module"
-    root_sh "
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get install -y --no-install-recommends build-essential libelf-dev pkg-config git
-    if [ -d '$WG_SRC_DIR/.git' ]; then
-        git -C '$WG_SRC_DIR' fetch --depth=1 origin
-        git -C '$WG_SRC_DIR' reset --hard FETCH_HEAD
-    else
-        rm -rf '$WG_SRC_DIR'
-        git clone --depth=1 '$WG_COMPAT_URL' '$WG_SRC_DIR'
-    fi
-    make -C '$KERNEL_BUILD_DIR' -j\"\$(nproc)\" M='$WG_SRC_DIR/src' modules
-    make -C '$KERNEL_BUILD_DIR' M='$WG_SRC_DIR/src' modules_install
-    depmod -a '$KERNEL_RELEASE'
-    modprobe wireguard
-    "
+    log "Building pinned wireguard-linux-compat kernel module"
+    build_wireguard compat
 fi
 
 if ! lsmod | grep -q '^wireguard' && [ ! -d /sys/module/wireguard ]; then
@@ -231,7 +264,22 @@ fi
 
 if [ -n "$CONFIG_SRC" ]; then
     log "Installing WireGuard config to /etc/wireguard/wg0.conf"
-    run_root install -m 600 "$CONFIG_SRC" /etc/wireguard/wg0.conf
+    run_root sh -eu -c '
+        file=/etc/wireguard/wg0.conf
+        [ ! -L "$file" ] || exit 1
+        tmp=$(mktemp /etc/wireguard/.wg0.XXXXXXXX)
+        trap '\''rm -f "$tmp"'\'' EXIT
+        install -m 600 -- "$1" "$tmp"
+        if [ -e "$file" ]; then
+            [ "$2" = 1 ] && [ -f "$file" ] && [ ! -e /sys/class/net/wg0 ] || exit 1
+            backup=$(mktemp /etc/wireguard/wg0.conf.backup.XXXXXXXX)
+            install -m 600 "$file" "$backup"
+            echo "Backup saved to $backup"
+            mv -f "$tmp" "$file"
+        else
+            ln "$tmp" "$file"
+        fi
+    ' sh "$CONFIG_SRC" "$REPLACE_CONFIG"
 fi
 
 log "Installing wg-endpoint-manager"
